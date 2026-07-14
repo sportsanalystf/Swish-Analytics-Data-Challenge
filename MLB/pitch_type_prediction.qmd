@@ -1,0 +1,776 @@
+---
+title: "Predicting the Next Pitch Type"
+subtitle: "Data Science Project"
+author: "Faizan Khan"
+date: today
+format:
+  html:
+    toc: true
+    toc-location: left
+    toc-depth: 3
+    toc-title: "Contents"
+    theme: cosmo
+    code-fold: false
+    code-overflow: wrap
+    embed-resources: true
+    fig-width: 9
+    fig-height: 5
+    df-print: paged
+    page-layout: full
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+```{=html}
+<style>
+.quarto-title-block .quarto-title .title { color:#0b2545; }
+h1, h2 { color:#0b2545; border-bottom:2px solid #e3e8ef; padding-bottom:4px; }
+h3 { color:#13315c; }
+.red-header { color:#c1432a; font-weight:800; letter-spacing:.5px; }
+.answer { color:#c1432a; font-weight:700; }
+#mlb-logo { position:fixed; top:8px; left:10px; height:78px; z-index:1000; opacity:.97; }
+body { font-size:15px; }
+table { font-size:13px; }
+</style>
+<svg id="mlb-logo" role="img" aria-label="MLB logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 140">
+  <circle cx="60" cy="55" r="47" fill="#ffffff" stroke="#0b2545" stroke-width="3"/>
+  <path d="M33 21 C 46 40, 46 70, 33 89" fill="none" stroke="#c1432a" stroke-width="2.6"/>
+  <path d="M87 21 C 74 40, 74 70, 87 89" fill="none" stroke="#c1432a" stroke-width="2.6"/>
+  <g stroke="#c1432a" stroke-width="1.7">
+    <line x1="35" y1="31" x2="44" y2="29"/><line x1="38" y1="45" x2="47" y2="44"/>
+    <line x1="38" y1="60" x2="47" y2="61"/><line x1="36" y1="74" x2="45" y2="76"/>
+    <line x1="85" y1="31" x2="76" y2="29"/><line x1="82" y1="45" x2="73" y2="44"/>
+    <line x1="82" y1="60" x2="73" y2="61"/><line x1="84" y1="74" x2="75" y2="76"/>
+  </g>
+  <text x="60" y="130" text-anchor="middle" font-family="Arial Black,Arial,sans-serif" font-weight="900" font-size="26" fill="#0b2545" letter-spacing="1">MLB</text>
+</svg>
+```
+
+<h1 class="red-header">Executive Summary</h1>
+
+**Objective.** 
+
+Estimate the probability of the **next pitch type** — fastball, slider, change-up, and so on — using everything we know **before the pitch is thrown**, from one full season (2011) of pitch-by-pitch data.
+
+**Observations / Findings:**
+
+- Fastballs dominate. About **65%** of pitches are some kind of fastball, so guessing "fastball" every time is already right roughly two times in three. That number is the bar everything else has to clear.
+
+- We frame the question three ways, easiest to hardest:
+
+    - **Fastball or not** — the model reaches **68% accuracy** and **AUC 0.70**, against a 65% guess-the-majority baseline.
+
+    - **Three families (Fastball / Breaking / Offspeed)** — the best model lands at **66.4% accuracy**, and the probability quality improves a lot: log-loss drops from **0.86** at baseline to **0.73**.
+
+    - **The exact pitch code (FF, SL, SI, …)** — **39%** top-1, but **77%** of the time the actual pitch is in the model's **top three** guesses.
+
+- The biggest drivers are what you'd expect from watching a game: how often this pitcher throws each pitch (their recent tendency), the **count**, and **what was just thrown**. Handedness and game state add a little on top.
+
+**Bottom line :**
+
+- A lot of what decides the next pitch happens in the catcher's head and the pitcher's grip — the called pitch, the game plan against this hitter — and none of that is in the data.
+
+- What we can do well is turn the pre-pitch picture into a reliable, well-calibrated set of probabilities that clearly beat the naive baseline and, for the exact-pitch problem, almost always put the right answer in the top few.
+
+---
+
+# Setup and Data
+
+We use one season of pitch-by-pitch data (2011) — about 720,000 pitches. The file lists, for every pitch, the game situation before it was thrown plus a label for what the pitch turned out to be.
+
+One decision shapes everything that follows, so it is worth stating up front. The data ships with a metadata file that flags each column as available **before** the pitch or only **after** it. Almost every tracking measurement — pitch speed, movement, spin, and the pitch-type label itself — is recorded *after* the ball is thrown. Using any of those to predict the pitch would be cheating: you cannot know a pitch's speed before it exists. So we keep only the pre-pitch fields and build the rest of our signal from history.
+
+```{python}
+
+# imports & global plot style
+
+import os, warnings, time
+import numpy as np, pandas as pd
+import matplotlib.pyplot as plt, matplotlib.ticker as mtick
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+pd.set_option("display.float_format", lambda v: f"{v:,.4f}")
+
+# consistent visual identity 
+
+NAVY, RUST, GREEN, GOLD, GREY = "#1f3a5f", "#c1432a", "#1a936f", "#f5c518", "#9aa0a6"
+
+sns.set_theme(style="whitegrid")
+
+plt.rcParams.update({
+    "figure.dpi": 110, "figure.figsize": (9, 4.6), "font.size": 10,
+    "axes.grid": True, "grid.alpha": .25, "axes.spines.top": False, "axes.spines.right": False,
+    "axes.titlesize": 12, "axes.titleweight": "bold",
+})
+
+PCT = mtick.PercentFormatter(1)
+RNG = 42
+
+```
+
+```{python}
+
+# helper functions
+
+def resolve_path(candidates):
+    """Return the first path that exists (keeps the document portable across machines)."""
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    return candidates[0]
+
+CONFIG = {
+    "DATA_PATH": resolve_path(["pitches", "MLB/pitches",
+                               os.path.expanduser("~/Desktop/Swish Analytics/MLB/pitches")]),
+    
+    "META_PATH": resolve_path(["pitch_by_pitch_metadata.csv",
+                               os.path.expanduser("~/Desktop/Swish Analytics/MLB/pitch_by_pitch_metadata.csv")]),
+    
+    # only columns known BEFORE the pitch (+ pitch_type, used as the TARGET only)
+    "USE_COLS": ["game_pk","date","inning","top","at_bat_num","pcount_at_bat","pcount_pitcher",
+        "balls","strikes","fouls","outs","stand","p_throws","pitcher_id","batter_id",
+        "away_team_runs","home_team_runs","on_1b","on_2b","on_3b","b_height","pitch_type"],
+    
+    "TARGET_RAW": "pitch_type",
+    
+    # group the raw MLBAM codes into three families
+    "FAMILY_MAP": {"FF":"Fastball","FT":"Fastball","SI":"Fastball","FC":"Fastball","FS":"Fastball",
+        "FA":"Fastball","SL":"Breaking","CU":"Breaking","KC":"Breaking","SC":"Breaking",
+        "KN":"Breaking","EP":"Breaking","CH":"Offspeed","FO":"Offspeed"},
+    "DROP_CODES": ["IN","PO","UN","AB"],                         # not real pitch selections
+    "MULTI_KEEP": ["FF","SL","SI","FT","CH","CU","FC","FS","KC"],
+    "TEST_FRACTION": 0.20,        # the most-recent 20% of the season is the held-out test set
+    "TRAIN_SAMPLE": 150_000,      # rows used to FIT (test is always full); None = train on all
+    "N_JOBS": 1,
+    "RF_ESTIMATORS": 60,
+    "HGB_MAX_ITER": 250,
+}
+
+def expanding_rate(df, key, indicator):
+    """Leakage-safe season-to-date rate of `indicator` within `key`, using only PRIOR rows.
+    Cumulative count of the event up to but NOT including the current pitch, over pitches seen."""
+    ind  = indicator.astype(float)
+    seen = df.groupby(key).cumcount()
+    prior = ind.groupby(df[key]).cumsum() - ind
+    return np.where(seen > 0, prior / seen.replace(0, np.nan), np.nan)
+
+print("Data file:", os.path.basename(CONFIG["DATA_PATH"]), "| exists:", os.path.exists(CONFIG["DATA_PATH"]))
+
+```
+
+## Defining the modeling population
+
+We keep pitches with a real pitch-type label and drop the codes that are not pitch *selections* — intentional balls, pitchouts, and a handful of unknown / automatic codes. We then sort everything in time order (date → game → at-bat → pitch within the at-bat), which every history feature and the train/test split rely on.
+
+
+```{python}
+
+raw = pd.read_csv(CONFIG["DATA_PATH"], usecols=CONFIG["USE_COLS"], low_memory=False)
+
+df = raw.dropna(subset=[CONFIG["TARGET_RAW"]]).copy()
+df = df[~df[CONFIG["TARGET_RAW"]].isin(CONFIG["DROP_CODES"])]
+df = df[df[CONFIG["TARGET_RAW"]].isin(CONFIG["FAMILY_MAP"].keys())]
+df = df.sort_values(["date","game_pk","at_bat_num","pcount_at_bat"]).reset_index(drop=True)
+
+print(f"Raw pitches loaded ....... {len(raw):,}")
+print(f"Modeling population ...... {len(df):,}  ({len(df)/len(raw):.1%} kept)")
+print(f"Games: {df.game_pk.nunique():,} | Pitchers: {df.pitcher_id.nunique():,} | "
+      f"Dates: {df.date.min()} -> {df.date.max()}")
+
+df.head(3)
+```
+
+# Exploratory Data Analysis
+
+## Class balance & pitch mix
+
+```{python}
+
+fam = df[CONFIG["TARGET_RAW"]].map(CONFIG["FAMILY_MAP"])
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+vc = df[CONFIG["TARGET_RAW"]].value_counts()
+
+ax[0].bar(vc.index, vc.values, color=NAVY, alpha=.9)
+ax[0].set_title("Raw pitch-type codes"); ax[0].set_ylabel("count")
+ax[0].yaxis.set_major_formatter(mtick.FuncFormatter(lambda x,_: f"{int(x/1000)}k"))
+
+fc = fam.value_counts(); cmap = {"Fastball":RUST,"Breaking":NAVY,"Offspeed":GREEN}
+
+ax[1].pie(fc.values, labels=fc.index, autopct="%1.1f%%", colors=[cmap[k] for k in fc.index],
+          startangle=90, wedgeprops=dict(width=0.45, edgecolor="w"))
+ax[1].set_title("Grouped pitch families")
+
+plt.tight_layout(); 
+plt.show()
+```
+
+**Note:**
+
+- The target is unbalanced. Four-seam fastballs (`FF`) alone are about a third of all pitches, and the fastball *family* is roughly two-thirds. That means plain accuracy is a weak yardstick here — a model that always says "fastball" already scores ~65%, so we lean on log-loss and lift over that baseline instead.
+
+- Grouping the dozen-plus raw codes into three families (Fastball / Breaking / Offspeed) gives a cleaner, more stable target, which is the main way we'll frame the problem.
+
+## Situational structure
+
+These are the pre-pitch situations a hitter actually reads: the **count**, the **inning**, how deep we are into the **at-bat**, and the **handedness** matchup.
+
+```{python}
+
+tmp = df.assign(is_fb=(fam=="Fastball").astype(int))
+base_rate = tmp.is_fb.mean()
+
+fig, ax = plt.subplots(figsize=(6.4, 4.3))
+
+piv = tmp.pivot_table(index="balls", columns="strikes", values="is_fb", aggfunc="mean")
+
+sns.heatmap(piv, annot=True, fmt=".0%", cmap="RdYlBu_r", center=0.65,
+            cbar_kws={"label":"P(fastball)"}, ax=ax, linewidths=.5)
+
+ax.set_title("Fastball rate by count"); ax.set_xlabel("strikes"); ax.set_ylabel("balls"); ax.invert_yaxis()
+
+plt.tight_layout(); plt.show()
+
+```
+
+```{python}
+
+fig, ax = plt.subplots(1, 3, figsize=(13.5, 3.8))
+
+plat = tmp.groupby(["p_throws","stand"])["is_fb"].mean().unstack()
+
+plat.plot(kind="bar", ax=ax[0], color=[NAVY, RUST])
+
+ax[0].set_title("by handedness matchup"); ax[0].set_xlabel("pitcher throws"); ax[0].set_ylabel("P(fastball)")
+ax[0].legend(title="batter stands"); ax[0].tick_params(axis="x", rotation=0); ax[0].set_ylim(0.5, 0.75)
+
+inn = tmp[tmp.inning<=9].groupby("inning")["is_fb"].mean()
+
+ax[1].plot(inn.index, inn.values, "o-", color=RUST); ax[1].axhline(base_rate, color=GREY, ls="--")
+ax[1].set_title("by inning"); ax[1].set_xlabel("inning"); ax[1].set_ylabel("P(fastball)")
+
+pn = tmp[tmp.pcount_at_bat<=8].groupby("pcount_at_bat")["is_fb"].mean()
+
+ax[2].plot(pn.index, pn.values, "o-", color=GREEN); ax[2].axhline(base_rate, color=GREY, ls="--")
+ax[2].set_title("by pitch # in at-bat"); ax[2].set_xlabel("pitch # in at-bat"); ax[2].set_ylabel("P(fastball)")
+
+plt.tight_layout(); 
+plt.show()
+
+```
+
+**Note:**
+
+- When the pitcher is behind (3-0, 2-0) they go to the pitch they can throw for a strike — the fastball — and the rate climbs into the 80–90% range. When they are ahead (0-2, 1-2) they can afford to drop in a breaking ball, and the fastball rate falls.
+
+- Same-handed matchups see a few more fastballs than opposite-handed ones, the fastball rate drifts down as the game goes on, and the first pitch of an at-bat is the most fastball-heavy. Each effect is modest on its own, but they all point the same way and a model can stack them.
+
+## Sequencing & pitcher identity
+
+Two of the most useful signals: **who is on the mound**, and **what they just threw**.
+
+```{python}
+
+fig, ax = plt.subplots(1, 2, figsize=(12.5, 4))
+
+pf = tmp.groupby("pitcher_id")["is_fb"].agg(["mean","size"]); pf = pf[pf["size"]>=200]
+
+ax[0].hist(pf["mean"], bins=30, color=NAVY, edgecolor="w")
+ax[0].axvline(base_rate, color=RUST, ls="--", label=f"league avg {base_rate:.0%}")
+ax[0].set_title("Fastball rate varies by pitcher"); ax[0].set_xlabel("pitcher fastball rate")
+ax[0].set_ylabel("# pitchers (>=200 pitches)"); ax[0].legend()
+
+ab = df.assign(fam=fam)
+
+ab["prev"] = ab.groupby(df.game_pk.astype(str)+"_"+df.at_bat_num.astype(str))["fam"].shift(1)
+
+seq = (ab.dropna(subset=["prev"]).pivot_table(index="prev", columns="fam", aggfunc="size", fill_value=0))
+seq = seq.div(seq.sum(1), axis=0).loc[["Fastball","Breaking","Offspeed"],["Fastball","Breaking","Offspeed"]]
+
+sns.heatmap(seq, annot=True, fmt=".0%", cmap="Blues", ax=ax[1], cbar_kws={"label":"P(next | prev)"})
+
+ax[1].set_title("Pitch sequencing within at-bat"); ax[1].set_xlabel("next pitch"); ax[1].set_ylabel("previous pitch")
+
+plt.tight_layout(); 
+plt.show()
+```
+
+**Note:**
+
+- Fastball usage runs all the way from knuckleballers near 0% to pure power arms near 90%, so simply knowing who is pitching tells you a lot. This is exactly why a per-pitcher tendency feature is worth building.
+
+- After a fastball the next pitch is most often another fastball; after a breaking ball or change-up the mix shifts. Pitchers play off the previous pitch, and the model can use that.
+
+## What we are allowed to use
+
+Before engineering anything, it is worth making the leakage point concrete. The metadata file tells us which fields exist before the pitch and which are measured after it.
+
+```{python}
+
+meta = pd.read_csv(CONFIG["META_PATH"], encoding="latin-1")
+
+avail = meta["available_prior_to_pitch"].astype(str).str.strip()
+print("Field availability flags:\n", avail.value_counts().to_string(), "\n")
+
+leaky = set(meta.loc[avail=="No", "column_name"])
+
+post = [c for c in ["pitch_type","start_speed","end_speed","pfx_x","pfx_z","break_length","spin_rate","nasty"] if c in leaky]
+
+print("Measured AFTER the pitch (cannot be used):", post)
+
+```
+
+**Note:**
+
+- Only the 28 pre-pitch fields are fair game — the game situation, the matchup, and identifiers. The 44 post-pitch fields, including speed, movement, spin, and the pitch label itself, are off-limits as inputs. Anything built from them would leak the answer.
+
+# Feature Engineering
+
+We build two kinds of features.
+
+**(A) Pre-snap situation** — count, outs, inning, score, runners on base, how deep into the at-bat we are, handedness, and batter height. All recorded before the pitch.
+
+**(B) History (prior-form)** — what this pitcher and at-bat have looked like *so far*, built so a row never sees its own or any future pitch:
+
+| Built from | Feature(s) | How |
+|---|---|---|
+| pitch log | the previous 1–2 pitch families *this at-bat* | shifted within the at-bat |
+| pitch log | the pitcher's season-to-date share of Fastball / Breaking / Offspeed | expanding, excludes current pitch |
+| pitch log | how many pitches we have already seen from this pitcher | running count |
+
+```{python}
+
+def add_features(d, fam_map):
+    """Pure, reproducible feature builder. Assumes d is already sorted in time order."""
+    d = d.copy()
+    d["family"] = d[CONFIG["TARGET_RAW"]].map(fam_map)
+
+    # base & score state
+    for b in ["on_1b","on_2b","on_3b"]:
+        d[b+"_occ"] = d[b].notna().astype(int)
+    
+    d["runners_on"]  = d.on_1b_occ + d.on_2b_occ + d.on_3b_occ
+    d["scoring_pos"] = ((d.on_2b_occ==1) | (d.on_3b_occ==1)).astype(int)
+    d["pitcher_lead"] = np.where(d.top==1, d.home_team_runs - d.away_team_runs,
+                                          d.away_team_runs - d.home_team_runs)
+    # count / at-bat
+    d["is_first_pitch"] = (d.pcount_at_bat == 1).astype(int)
+    d["two_strikes"]    = (d.strikes >= 2).astype(int)
+    d["three_balls"]    = (d.balls   >= 3).astype(int)
+    d["even_count"]     = (d.balls == d.strikes).astype(int)
+    d["count_diff"]     = d.balls - d.strikes
+    d["count_str"]      = d.balls.astype(str) + "-" + d.strikes.astype(str)
+    
+    # matchup
+    d["platoon_same"] = (d.stand == d.p_throws).astype(int)
+    
+    def to_inches(h):
+        try: ft, inch = str(h).split("-"); return int(ft)*12 + int(inch)
+        except Exception: return np.nan
+    
+    d["b_height_in"] = d["b_height"].map(to_inches)
+    
+    # sequential: the previous pitch(es) this at-bat
+    ab = d.game_pk.astype(str) + "_" + d.at_bat_num.astype(str)
+    
+    d["prev_fam"]  = d.groupby(ab)["family"].shift(1).fillna("NONE")
+    d["prev_fam2"] = d.groupby(ab)["family"].shift(2).fillna("NONE")
+    
+    # pitcher tendency so far this season (leakage-safe, via the helper)
+    d["pit_seen"] = d.groupby("pitcher_id").cumcount()
+    
+    for f in ["Fastball","Breaking","Offspeed"]:
+        d["pit_rate_"+f] = expanding_rate(d, "pitcher_id", d.family == f)
+
+    numeric = ["inning","top","pcount_at_bat","pcount_pitcher","balls","strikes","fouls",
+        "outs","runners_on","scoring_pos","on_1b_occ","on_2b_occ","on_3b_occ","pitcher_lead",
+        "is_first_pitch","two_strikes","three_balls","even_count","count_diff","platoon_same",
+        "b_height_in","pit_seen","pit_rate_Fastball","pit_rate_Breaking","pit_rate_Offspeed"]
+    
+    categorical = ["stand","p_throws","prev_fam","prev_fam2","count_str"]
+    
+    return d, numeric, categorical
+
+df, NUM, CAT = add_features(df, CONFIG["FAMILY_MAP"])
+
+print(f"{len(NUM)} numeric + {len(CAT)} categorical features")
+
+```
+
+We frame the target three ways — fastball-or-not, the three families, and the exact pitch code:
+
+```{python}
+
+df["y_fastball"] = (df.family == "Fastball").astype(int)
+
+df["y_family"]   = df.family
+
+df["y_multi"]    = df[CONFIG["TARGET_RAW"]].where(
+    df[CONFIG["TARGET_RAW"]].isin(CONFIG["MULTI_KEEP"]), "OTHER")
+
+for col in ["y_fastball","y_family","y_multi"]:
+    print(f"\n{col}:\n" + df[col].value_counts(normalize=True).round(3).to_string())
+```
+
+**Note:**
+
+- Every history feature is a season-to-date number that stops at the previous pitch — the previous-pitch lags are shifted within the at-bat, and the pitcher tendencies are an expanding average that subtracts the current pitch. A row can never see its own outcome.
+
+- Early in the season a pitcher has little history, so those features start out noisy and settle as the games pile up.
+
+## Univariate analysis
+
+Pitch family is a three-way target, so instead of a single correlation we look at how the fastball rate moves across the values of a few key features.
+
+```{python}
+fig, ax = plt.subplots(1, 2, figsize=(12, 4))
+
+# fastball rate across the pitcher's own tendency (the strongest single feature)
+b = pd.qcut(df.pit_rate_Fastball, 10, duplicates="drop")
+
+g = df.assign(is_fb=(fam=="Fastball").astype(int)).groupby(b)["is_fb"].mean()
+
+ax[0].plot(range(len(g)), g.values, "o-", color=NAVY); ax[0].axhline(base_rate, color=RUST, ls="--", label="league avg")
+ax[0].set_title("Fastball rate by pitcher's season-to-date fastball rate")
+ax[0].set_xlabel("pitcher fastball-rate decile (low → high)"); ax[0].set_ylabel("P(fastball)")
+ax[0].yaxis.set_major_formatter(PCT); ax[0].legend(fontsize=8)
+
+# fastball rate by previous pitch family
+g2 = df.assign(is_fb=(fam=="Fastball").astype(int)).groupby("prev_fam")["is_fb"].mean().reindex(
+        ["NONE","Fastball","Breaking","Offspeed"])
+
+ax[1].bar(g2.index, g2.values, color=[GREY, RUST, NAVY, GREEN]); ax[1].axhline(base_rate, color="k", ls="--", lw=.8)
+ax[1].set_title("Fastball rate by previous pitch in the at-bat"); ax[1].set_xlabel("previous pitch")
+ax[1].set_ylabel("P(fastball)"); ax[1].yaxis.set_major_formatter(PCT)
+
+plt.tight_layout(); 
+plt.show()
+```
+
+**Note:**
+
+- The pitcher's own tendency tracks almost one-for-one with the chance of a fastball — the clearest single relationship in the data, and a good sign the feature is doing real work.
+
+- The previous pitch matters in the expected direction: a fastball is most likely to follow a fastball, less likely after a breaking ball or change-up.
+
+# Modeling
+
+## Methodology
+
+We treat this as **probabilistic multi-class classification**. For the three families $k \in \{\text{Fastball}, \text{Breaking}, \text{Offspeed}\}$ and a feature vector $x$, we estimate
+
+$$
+P(y = k \mid x) = \frac{\exp(\beta_k^\top x)}{\sum_{j}\exp(\beta_j^\top x)} .
+$$
+
+Logistic regression learns the $\beta_k$ directly; tree models (random forest, gradient boosting) estimate the same class probabilities while picking up interactions — like *two strikes against a breaking-ball pitcher* — on their own.
+
+**Validation.** 
+
+Because we are predicting the *next* pitch, the fair test is forward in time. A random split would drop nearly identical situations from the same game on both sides and flatter the score. So we **train on the early season and test on the most-recent 20% of dates**. 
+
+```{python}
+
+dates = np.sort(df.date.unique())
+
+split_date = dates[int(len(dates) * (1 - CONFIG["TEST_FRACTION"]))]
+train_df, test_df = df[df.date < split_date].copy(), df[df.date >= split_date].copy()
+
+fit_df = train_df
+
+if CONFIG["TRAIN_SAMPLE"] and len(train_df) > CONFIG["TRAIN_SAMPLE"]:
+    fit_df = train_df.sample(CONFIG["TRAIN_SAMPLE"], random_state=RNG)
+
+print(f"Split date: {split_date}")
+print(f"Train: {len(train_df):,}  ({train_df.date.min()} -> {train_df.date.max()})")
+print(f"Test : {len(test_df):,}  ({test_df.date.min()} -> {test_df.date.max()})")
+print(f"Fitting on {len(fit_df):,} pitches; evaluating on {len(test_df):,}.")
+
+```
+
+```{python}
+
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
+from sklearn.metrics import (accuracy_score, log_loss, f1_score, top_k_accuracy_score,
+                             classification_report, confusion_matrix, roc_auc_score, roc_curve)
+
+def make_preprocessor(scale=False):
+    steps = [("impute", SimpleImputer(strategy="median"))] + ([("scale", StandardScaler())] if scale else [])
+    return ColumnTransformer([("num", Pipeline(steps), NUM),
+        ("cat", OneHotEncoder(handle_unknown="ignore", min_frequency=20), CAT)])
+
+Xtr, Xte = fit_df[NUM+CAT], test_df[NUM+CAT]
+yfam_tr, yfam_te = fit_df.y_family, test_df.y_family
+
+FAM = np.array(sorted(yfam_tr.unique()))
+```
+
+## The predictive model
+
+We build up step by step, so each rung answers "did the extra complexity buy anything?": a majority guess, a smarter baseline that just plays each pitcher's own tendency, then logistic regression, a decision tree, a random forest, gradient boosting, and finally an average of the three strongest models.
+
+```{python}
+
+RESULTS = []
+
+def record(name, proba):
+    pred = FAM[np.argmax(proba, axis=1)]
+    row = {"model": name, "accuracy": accuracy_score(yfam_te, pred),
+           "macro_F1": f1_score(yfam_te, pred, average="macro"),
+           "log_loss": log_loss(yfam_te, proba, labels=list(FAM)),
+           "top2_acc": top_k_accuracy_score(yfam_te, proba, k=2, labels=list(FAM))}
+    RESULTS.append(row)
+    print(f"{name:28s}  acc {row['accuracy']:.4f} | macroF1 {row['macro_F1']:.4f} | "
+          f"logloss {row['log_loss']:.4f} | top2 {row['top2_acc']:.3f}")
+
+def aligned(model):
+    p = model.predict_proba(Xte)
+    return p[:, [list(model.classes_).index(c) for c in FAM]]
+
+# (1) majority class
+prior = yfam_tr.value_counts(normalize=True).reindex(FAM).values
+record("Baseline: majority", np.tile(prior, (len(yfam_te), 1)))
+
+# (2) play each pitcher's own season-to-date tendency
+rate_cols = ["pit_rate_Fastball","pit_rate_Breaking","pit_rate_Offspeed"]; fmap = ["Fastball","Breaking","Offspeed"]
+
+ctx = test_df[rate_cols].copy()
+
+for c, f in zip(rate_cols, fmap):
+    ctx[c] = ctx[c].fillna(prior[list(FAM).index(f)])
+
+ctx = ctx.div(ctx.sum(1), axis=0).values
+record("Baseline: pitcher tendency", ctx[:, [fmap.index(c) for c in FAM]])
+
+# (3)-(6) learned models
+def fit_record(name, est, scale=False):
+    pipe = Pipeline([("prep", make_preprocessor(scale)), ("clf", est)]).fit(Xtr, yfam_tr)
+    record(name, aligned(pipe)); return pipe
+
+logreg = fit_record("Logistic regression",
+    LogisticRegression(max_iter=200, n_jobs=CONFIG["N_JOBS"]), scale=True)
+
+tree = fit_record("Decision tree (depth 12)",
+    DecisionTreeClassifier(max_depth=12, min_samples_leaf=200, random_state=RNG))
+
+rf = fit_record("Random forest",
+    RandomForestClassifier(n_estimators=CONFIG["RF_ESTIMATORS"], max_depth=16,
+        min_samples_leaf=80, n_jobs=CONFIG["N_JOBS"], random_state=RNG))
+
+hgb = fit_record("Hist gradient boosting",
+    HistGradientBoostingClassifier(max_iter=CONFIG["HGB_MAX_ITER"], learning_rate=0.08,
+        max_leaf_nodes=63, l2_regularization=1.0, random_state=RNG))
+
+# (7) average the three strongest (gradient boosting weighted double)
+proba_ens = (aligned(logreg) + aligned(rf) + 2*aligned(hgb)) / 4.0
+record("Soft-voting ensemble", proba_ens)
+
+```
+
+```{python}
+
+lb = pd.DataFrame(RESULTS).sort_values("accuracy", ascending=False).reset_index(drop=True)
+base = lb.loc[lb.model=="Baseline: majority", "accuracy"].iloc[0]
+lb["lift_pp"] = ((lb["accuracy"] - base) * 100).round(2)
+
+lb.round(4)
+```
+
+# Evaluation
+
+We judge the family models on two things: do they **rank** pitches better than a coin flip (accuracy, top-2), and are the **probabilities trustworthy** (log-loss). Here is how each one did on the held-out late-season slice, one at a time.
+
+## Results
+
+**Baseline: majority.** The floor. It ignores the situation and predicts the league mix on every pitch, so it scores the share of the biggest class — about **64.9%** accuracy — with the worst log-loss (**0.86**). Everything else has to beat this to earn its place.
+
+**Baseline: pitcher tendency.** Before any machine learning, we just play each pitcher's own season-to-date mix. That alone lifts accuracy to **65.7%** and cuts log-loss to **0.80**. The jump is telling: knowing *who is on the mound* is most of the story.
+
+**Logistic regression.** The first real model, and a clear step up — **66.0%** accuracy and log-loss **0.75**. A simple linear model, given the count, the pitcher tendency, and the previous pitch, already captures most of the signal that is there. It is also the easiest to explain, which makes it the benchmark for the rest.
+
+**Decision tree.** A single tree lands a touch below logistic (**65.9%**, log-loss 0.76). On its own a tree tends to over-fit the noise in a problem this random, which is why the bagged and boosted versions below do better.
+
+**Random forest.** Averaging many trees pushes accuracy to **66.4%** and trims log-loss to **0.74**. The bagging smooths out the single tree's noise and picks up interactions the linear model can't.
+
+**Hist gradient boosting.** The strongest single learner on probability quality — the best log-loss (**0.73**) and top-2 (**93.0%**), with accuracy at **66.3%**. Boosting builds the model in small corrective steps, which suits a noisy target when the trees are kept shallow.
+
+**Soft-voting ensemble.** Averaging logistic, random forest, and gradient boosting gives the best accuracy of the group (**66.4%**) and essentially ties the best log-loss. Blending different model types mostly buys stability rather than a big jump.
+
+**The short version:** the big leap is from "majority" to "play the pitcher's tendency," and then again to the first real model. After that the models are bunched together — logistic gets you most of the way, the trees add a little, and the ensemble is the steadiest.
+
+```{python}
+
+order = lb.sort_values("accuracy")
+cols = [GREY if m.startswith("Baseline") else NAVY for m in order.model]
+
+fig, ax = plt.subplots(figsize=(8.5, 4))
+
+ax.barh(order.model, order.accuracy, color=cols)
+ax.axvline(base, color=RUST, ls="--", label=f"majority baseline {base:.3f}")
+ax.set_xlim(0.6, order.accuracy.max()+0.02); ax.set_xlabel("test accuracy")
+ax.set_title("Model ladder — grouped-family accuracy"); ax.legend(loc="lower right")
+
+for y, v in enumerate(order.accuracy): ax.text(v+0.0008, y, f"{v:.3f}", va="center", fontsize=9)
+
+plt.tight_layout(); plt.show()
+```
+
+## Calibration & confusion
+
+A probability is only useful if "70%" really happens about 70% of the time. The reliability curve checks that; the confusion matrix shows where the model mixes families up.
+
+```{python}
+
+from sklearn.calibration import calibration_curve
+
+best_name = lb[~lb.model.str.startswith("Baseline")].iloc[0]["model"]
+fitted = {"Logistic regression":logreg,"Decision tree (depth 12)":tree,"Random forest":rf,"Hist gradient boosting":hgb}
+best_proba = proba_ens if best_name == "Soft-voting ensemble" else aligned(fitted[best_name])
+best_pred = FAM[np.argmax(best_proba, axis=1)]
+print("Best model:", best_name)
+print(classification_report(yfam_te, best_pred, digits=3))
+
+fig, ax = plt.subplots(1, 2, figsize=(12.5, 4.4))
+
+cm = confusion_matrix(yfam_te, best_pred, labels=FAM, normalize="true")
+
+sns.heatmap(cm, annot=True, fmt=".0%", cmap="Blues", xticklabels=FAM, yticklabels=FAM,
+            ax=ax[0], cbar_kws={"label":"row %"})
+ax[0].set_title(f"Confusion — {best_name}"); ax[0].set_xlabel("predicted"); ax[0].set_ylabel("actual")
+
+fbi = list(FAM).index("Fastball")
+fp, mp = calibration_curve((yfam_te=="Fastball").astype(int), best_proba[:, fbi], n_bins=10, strategy="quantile")
+
+ax[1].plot([0,1],[0,1],"--",color=GREY,label="perfect"); ax[1].plot(mp, fp, "o-", color=RUST, label=best_name)
+ax[1].set_title("Calibration — P(Fastball)"); ax[1].set_xlabel("predicted probability")
+ax[1].set_ylabel("observed frequency"); ax[1].legend()
+
+plt.tight_layout(); 
+plt.show()
+
+```
+
+**Note:**
+
+- The reliability points sit close to the diagonal, so the fastball probabilities can be read at face value.
+
+- The confusion matrix is honest about the imbalance: the model nails fastballs, is decent on breaking balls, and struggles to *recall* the rare off-speed family — it would rather predict the common classes. That is the cost of a skewed target, and it shows up in the lower macro-F1.
+
+## What the model uses
+
+```{python}
+
+from sklearn.inspection import permutation_importance
+
+samp = Xte.sample(6000, random_state=RNG); ysamp = test_df.loc[samp.index, "y_family"]
+pi = permutation_importance(hgb, samp, ysamp, n_repeats=2, random_state=RNG,
+                            scoring="accuracy", n_jobs=CONFIG["N_JOBS"])
+imp = pd.Series(pi.importances_mean, index=NUM+CAT).sort_values(ascending=False).head(15)
+
+fig, ax = plt.subplots(figsize=(8, 5))
+
+imp[::-1].plot(kind="barh", ax=ax, color=GREEN)
+ax.set_title("Permutation importance (top 15) — gradient boosting")
+ax.set_xlabel("drop in accuracy when the feature is shuffled")
+
+plt.tight_layout(); 
+plt.show()
+```
+
+**Note:**
+
+- The order matches the EDA: the pitcher's own fastball and breaking-ball tendencies come first, then the count (`strikes`, `count_diff`), then the previous pitch and basic game state. The model is leaning on the same things a hitter would.
+
+## The other two framings
+
+The grouped-family problem is the main event, but the same features feed the simpler (fastball-or-not) and harder (exact pitch code) versions. Here is gradient boosting on each, against its own majority baseline.
+
+```{python}
+
+def hgb_pipe():
+    return Pipeline([("prep", make_preprocessor()),
+        ("clf", HistGradientBoostingClassifier(max_iter=CONFIG["HGB_MAX_ITER"],
+            learning_rate=0.08, max_leaf_nodes=63, random_state=RNG))])
+
+# fastball or not
+hb = hgb_pipe().fit(Xtr, fit_df.y_fastball)
+pb = hb.predict_proba(Xte)[:, 1]
+
+print(f"FASTBALL-OR-NOT  acc {accuracy_score(test_df.y_fastball,(pb>.5).astype(int)):.4f} | "
+      f"AUC {roc_auc_score(test_df.y_fastball, pb):.4f} | "
+      f"baseline {max(test_df.y_fastball.mean(), 1-test_df.y_fastball.mean()):.4f}")
+
+# exact pitch code
+ym_tr, ym_te = fit_df.y_multi, test_df.y_multi
+
+MC = np.array(sorted(ym_tr.unique()))
+hm = hgb_pipe().fit(Xtr, ym_tr)
+pm = hm.predict_proba(Xte)[:, [list(hm.classes_).index(c) for c in MC]]
+mpred = MC[np.argmax(pm, axis=1)]
+
+print(f"EXACT PITCH CODE acc {accuracy_score(ym_te, mpred):.4f} | "
+      f"top3 {top_k_accuracy_score(ym_te, pm, k=3, labels=list(MC)):.4f} | "
+      f"baseline {ym_te.value_counts(normalize=True).max():.4f}")
+
+```
+
+```{python}
+
+fig, ax = plt.subplots(1, 2, figsize=(12.5, 4.6))
+
+fpr, tpr, _ = roc_curve(test_df.y_fastball, pb)
+ax[0].plot(fpr, tpr, color=NAVY, label=f"AUC {roc_auc_score(test_df.y_fastball, pb):.3f}")
+ax[0].plot([0,1],[0,1],"--",color=GREY); ax[0].set_title("Fastball or not — ROC")
+ax[0].set_xlabel("false positive rate"); ax[0].set_ylabel("true positive rate"); ax[0].legend(loc="lower right")
+
+cmm = confusion_matrix(ym_te, mpred, labels=MC, normalize="true")
+
+sns.heatmap(cmm, cmap="Blues", xticklabels=MC, yticklabels=MC, ax=ax[1], cbar_kws={"label":"row %"},
+            annot=True, fmt=".0%", annot_kws={"size":7})
+
+ax[1].set_title("Exact pitch code — confusion"); ax[1].set_xlabel("predicted"); ax[1].set_ylabel("actual")
+
+plt.tight_layout(); 
+plt.show()
+```
+
+**Note:**
+
+- Fastball-or-not reaches **68%** accuracy and **AUC 0.70**, a clear edge over the 65% baseline.
+
+- The exact-code model is right **39%** of the time outright, but the correct pitch is in its **top three** about **77%** of the time. So even when it can't name the pitch, it reliably narrows it to a short list — which is what you'd actually want at the plate.
+
+# Conclusions, Limitations & Next Steps
+
+**What we built.** A leakage-safe pipeline that turns the pre-pitch picture plus each pitcher's recent tendencies into calibrated pitch-type probabilities, framed three ways. Every framing beats its baseline: fastball-or-not at **68% / AUC 0.70**, the three families at **66.4%** with log-loss down from **0.86 to 0.73**, and the exact code at **77% top-three**.
+
+**Why the numbers sit where they do.** Pitch selection is partly a guessing game by design — pitchers and catchers work to stay unpredictable, and the actual call depends on the game plan against the hitter, the catcher's read, and the grip, none of which is in the data. So there is a real ceiling on a pre-pitch model, and modest accuracy with a solid lift over baseline is the right outcome here.
+
+**Limitations.**
+
+- One season only, so the model can't see how a pitcher's mix changes from year to year.
+
+- Tendencies are simple season-to-date averages; they don't adjust for the specific hitter or for in-game changes.
+
+- The first pitches of the season start from the league average because there's no history yet.
+
+- The rare off-speed family is hard to recall, a direct consequence of how skewed the target is.
+
+**Where I'd go next.**
+
+1. **Pitcher × count tendencies** with a bit of shrinkage — likely the biggest single gain, replacing one overall rate with situation-specific ones.
+
+2. **Batter-aware features** — how this hitter has been pitched, and platoon splits — plus the *result* of the previous pitch (ball, called strike, swing-and-miss).
+
+3. **Sequence models** (an RNN or Transformer over the at-bat) to learn tunneling and setup pitches that simple lags miss.
+
+4. **Multi-season training** with proper time-series cross-validation and probability calibration, and a per-pitcher model with partial pooling for arms with little data.

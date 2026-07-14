@@ -1,0 +1,794 @@
+---
+title: "Predicting Who Wins the Next Foul"
+subtitle: "Data Science Project"
+author: "Faizan Khan"
+date: today
+format:
+  html:
+    toc: true
+    toc-location: left
+    toc-depth: 3
+    toc-title: "Contents"
+    theme: cosmo
+    code-fold: false
+    code-overflow: wrap
+    embed-resources: true
+    fig-width: 9
+    fig-height: 5
+    df-print: paged
+    page-layout: full
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+```{=html}
+<style>
+.quarto-title-block .quarto-title .title { color:#0b2545; }
+h1, h2 { color:#0b2545; border-bottom:2px solid #e3e8ef; padding-bottom:4px; }
+h3 { color:#13315c; }
+.red-header { color:#c1432a; font-weight:800; letter-spacing:.5px; }
+.answer { color:#c1432a; font-weight:700; }
+#epl-logo { position:fixed; top:8px; left:10px; height:80px; z-index:1000; opacity:.97; }
+body { font-size:15px; }
+table { font-size:13px; }
+</style>
+<svg id="epl-logo" role="img" aria-label="Football logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 140">
+  <circle cx="60" cy="55" r="47" fill="#ffffff" stroke="#37003c" stroke-width="3"/>
+  <polygon points="60,33 77,45 71,65 49,65 43,45" fill="#37003c"/>
+  <g stroke="#37003c" stroke-width="2" fill="none">
+    <path d="M60 8 L60 33"/><path d="M107 55 L77 45"/><path d="M89 96 L71 65"/>
+    <path d="M31 96 L49 65"/><path d="M13 55 L43 45"/>
+  </g>
+  <g fill="#37003c">
+    <polygon points="60,8 68,14 60,20 52,14"/><polygon points="107,55 101,64 92,60 95,50"/>
+    <polygon points="89,96 79,94 80,84 90,86"/><polygon points="31,96 41,86 42,94 32,98"/>
+    <polygon points="13,55 25,50 28,60 19,64"/>
+  </g>
+  <text x="60" y="130" text-anchor="middle" font-family="Arial Black,Arial,sans-serif" font-weight="900" font-size="24" fill="#0b2545" letter-spacing="1">EPL</text>
+</svg>
+```
+
+<h1 class="red-header">Executive Summary</h1>
+
+**Objective.**
+
+Every time a player gets the ball — either by **receiving a pass** or by **winning a loose ball** — we want the chance that he **draws a foul on that touch**, before he passes, shoots, or loses it.
+
+The output is one number per touch: a *foul-winning probability*. It rewards a real skill (drawing fouls in good areas) without giving credit just for touching the ball a lot. 
+
+We use one full season of Premier League event data (2015/16, about 1.3 million events).
+
+**Observations / Findings:**
+
+- Winning a foul is **rare**. Across **323,322** ball-gains, a foul is won on only **1.6%** of them. So "accuracy" is a useless yardstick here — always guessing "no foul" is right 98.4% of the time.
+
+- We judge models on **ranking** (do the fouls get the highest scores?) and **honesty of the probability**, not accuracy.
+
+- Four simple things drive most of the signal, and they are exactly what you'd see on TV:
+
+  - Being **under pressure** when you get the ball raises the foul chance about **5.5×** (6.1% vs 1.1%).
+  - **Counter-attacks** are the hottest situation (**7.5%**).
+  - **Winning a loose ball** draws fouls more than **receiving a pass** (3.3% vs 1.4%).
+  - **Forwards and midfielders** win more fouls than defenders and goalkeepers.
+
+- **Where** it happens: the middle third and the wide areas just outside the box are hot; inside the penalty box is cold (referees rarely give a foul where the price is a penalty).
+
+- Our best model (**gradient boosting**) turns the pre-touch picture into probabilities that clearly beat the baseline: its **top 10% of touches draw fouls about 8% of the time versus near 0% at the bottom**, the probabilities are well-calibrated, and it ranks touches well (**AUC ≈ 0.80**).
+
+**Bottom line:**
+
+- A lot of what causes a foul is the defender's split-second decision, which is not in the data, so there is a real ceiling on how sharp any pre-touch model can be.
+
+- What we *can* do well is turn the situation before the touch into a trustworthy probability that reliably points at the touches most likely to win a foul — enough to build a player-level foul-drawing metric on top of it.
+
+---
+
+# Setup and Data
+
+We use one season of StatsBomb event data (2015/16). Each row is one event in a match — a pass, a carry, a tackle, a foul, and so on — with the game situation attached. From this we build our unit of study: a **ball-gain**, meaning the moment a player receives a pass or wins a loose ball.
+
+```{python}
+# imports & global plot style
+
+import os, warnings
+import numpy as np, pandas as pd
+import matplotlib.pyplot as plt, matplotlib.ticker as mtick
+from matplotlib.patches import Arc
+import seaborn as sns
+
+warnings.filterwarnings("ignore")
+pd.set_option("display.float_format", lambda v: f"{v:,.4f}")
+
+# one consistent colour scheme for the whole document
+NAVY, RUST, GREEN, GOLD, GREY = "#1f3a5f", "#c1432a", "#1a936f", "#f5c518", "#9aa0a6"
+
+sns.set_theme(style="whitegrid")
+
+plt.rcParams.update({
+    "figure.dpi": 110, "figure.figsize": (9, 4.6), "font.size": 10,
+    "axes.grid": True, "grid.alpha": .25, "axes.spines.top": False, "axes.spines.right": False,
+    "axes.titlesize": 12, "axes.titleweight": "bold",
+})
+
+PCT = mtick.PercentFormatter(1)
+RNG = 42
+```
+
+```{python}
+# settings and small helper functions
+
+def resolve_path(candidates):
+    """Return the first path that exists (keeps the document portable across machines)."""
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    return candidates[0]
+
+CONFIG = {
+    "DATA_PATH": resolve_path(["epl_event_data_15.csv", "Soccer/epl_event_data_15.csv",
+                               os.path.expanduser("~/Desktop/Swish Analytics/Soccer/epl_event_data_15.csv")]),
+    "MATCH_PATH": resolve_path(["epl_matches_15.csv", "Soccer/epl_matches_15.csv",
+                                os.path.expanduser("~/Desktop/Swish Analytics/Soccer/epl_matches_15.csv")]),
+    "PITCH_X": 120, "PITCH_Y": 80,          # StatsBomb pitch size, attack toward x = 120
+    "TEST_FRACTION": 0.20,                   # last 20% of matchdays are the held-out test set
+    "TRAIN_SAMPLE": 110_000,                 # rows used to FIT (test is always full); None = all
+    "SHRINK": 40,                            # smoothing for the season-to-date player rate
+    "N_JOBS": 1,                             # single process keeps memory in check
+}
+
+# events that are NOT a player taking control of the ball; dropping them makes each
+# player's on-ball run a single clean block (used to define the target below)
+NON_BALL = {"Pressure","Foul Committed","Starting XI","Half Start","Half End","Substitution",
+            "Tactical Shift","Injury Stoppage","Player On","Player Off","Referee Ball-Drop",
+            "Bad Behaviour"}
+
+def expanding_rate(df, key, indicator, shrink):
+    """Season-to-date rate of `indicator` within `key`, using only PRIOR rows.
+
+    Smoothed toward the overall base rate so early-season values are not pure noise.
+    A row never sees its own outcome, so this is leakage-safe.
+    """
+    ind   = indicator.astype(float)
+    seen  = df.groupby(key).cumcount()
+    prior = ind.groupby(df[key]).cumsum() - ind
+    base  = ind.mean()
+    return (prior + shrink * base) / (seen + shrink)
+
+print("Event file:", os.path.basename(CONFIG["DATA_PATH"]), "| exists:", os.path.exists(CONFIG["DATA_PATH"]))
+```
+
+## Loading the data
+
+
+```{python}
+# read the event feed (only the columns we need), in time order
+
+CAT_COLS = ["type.name","play_pattern.name","team.name","player.name","position.name",
+            "pass.height.name","pass.body_part.name","ball_receipt.outcome.name"]
+
+USE_COLS = ["index","period","minute","second","possession","location","under_pressure",
+            "player.id","match_id","pass.length","pass.angle"] + CAT_COLS
+
+dtypes = {c: "category" for c in CAT_COLS}
+
+dtypes.update({"period":"int8","minute":"int16","second":"int16",
+               "pass.length":"float32","pass.angle":"float32","match_id":"int32"})
+
+ev = (pd.read_csv(CONFIG["DATA_PATH"], usecols=USE_COLS, dtype=dtypes)
+        .sort_values(["match_id","index"]).reset_index(drop=True))
+
+ev["row"] = np.arange(len(ev), dtype="int32")
+
+matches = pd.read_csv(CONFIG["MATCH_PATH"], usecols=["match_id","match_date"])
+
+print(f"Events loaded ....... {len(ev):,}")
+print(f"Matches ............. {matches.match_id.nunique()}  "
+      f"({matches.match_date.min()} -> {matches.match_date.max()})")
+```
+
+## Defining the modeling population
+
+A **ball-gain** is a completed `Ball Receipt*` (a pass that reaches the player) or a `Ball Recovery` (winning a loose ball). We label it **1** if that same player wins a foul later in his own on-ball run — before he passes, shoots, or loses the ball — and **0** otherwise.
+
+Why the "clean block" trick works: a foul is stored as two rows, `Foul Committed` (by the offender) and `Foul Won` (by the victim), and `Pressure` rows from defenders sit in the middle of a player's run. 
+
+After dropping those, one player's run is a single unbroken block, so the label is simply: *does a `Foul Won` show up later in the same block?*
+
+```{python}
+# build one row per ball-gain, with the foul-won label
+
+def build_population(ev):
+    s = ev[~ev["type.name"].isin(NON_BALL)].copy().reset_index(drop=True)
+    s["p"] = np.arange(len(s))                                  # position in the cleaned stream
+    s["is_gain"] = ((s["type.name"] == "Ball Recovery") |
+                    ((s["type.name"] == "Ball Receipt*") &
+                     (s["ball_receipt.outcome.name"].isna())))  # drop incomplete receipts
+
+    # mark each player's unbroken run within a match
+    new_run = (s["player.name"] != s["player.name"].shift()) | (s["match_id"] != s["match_id"].shift())
+    s["run_id"] = new_run.cumsum()
+
+    # each row inherits the most recent gain in its run; a foul-won marks that gain as a "1"
+    s["gain_pos"] = np.where(s["is_gain"], s["p"], np.nan)
+    s["gain_pos"] = s.groupby("run_id")["gain_pos"].ffill()
+    won = set(s.loc[s["type.name"] == "Foul Won", "gain_pos"].dropna().astype(int))
+
+    g = s[s["is_gain"]].copy()
+    g["label"] = g["p"].isin(won).astype(int)
+    keep = ["row","match_id","player.id","player.name","type.name","under_pressure",
+            "play_pattern.name","position.name","period","minute","label"]
+    return g[keep]
+
+gains = build_population(ev)
+base_rate = gains["label"].mean()
+
+print(f"Ball-gains (our population) ... {len(gains):,}")
+print(f"Fouls won on a gain ........... {int(gains['label'].sum()):,}")
+print(f"Base rate ..................... {base_rate:.3%}")
+gains[["match_id","type.name","player.name","label"]].head(3)
+```
+
+```{python}
+# quick check: how many of the season's fouls fall inside our population?
+
+total_fouls = int((ev["type.name"] == "Foul Won").sum())
+captured = int(gains["label"].sum())
+
+print(f"All 'Foul Won' events ......... {total_fouls:,}")
+print(f"Inside a receive/recover gain . {captured:,}  ({captured/total_fouls:.0%})")
+```
+
+**Note:**
+
+- The other ~42% of fouls are won without a clean touch just before — from a header, a 50/50, or a dribble after a missed pass. Those sit outside our question ("after he receives or recovers the ball"), so leaving them out is correct, not a data problem.
+
+# Exploratory Data Analysis
+
+## How often is a foul won?
+
+```{python}
+# overall rate, and the rate split by how the ball was gained
+
+gt = gains["type.name"].map({"Ball Receipt*":"receipt","Ball Recovery":"recovery"})
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+
+ax[0].bar(["no foul","foul won"], [1-base_rate, base_rate], color=[GREY, RUST])
+ax[0].set_title("Fouls are rare"); ax[0].yaxis.set_major_formatter(PCT)
+
+for i,v in enumerate([1-base_rate, base_rate]):
+    ax[0].text(i, v, f"{v:.1%}", ha="center", va="bottom")
+
+r = gains.assign(gt=gt).groupby("gt")["label"].mean().sort_values()
+
+ax[1].bar(r.index, r.values, color=[NAVY, GREEN]); ax[1].axhline(base_rate, color=GREY, ls="--")
+ax[1].set_title("Foul-won rate by how the ball was gained")
+ax[1].set_ylabel("P(foul won)"); ax[1].yaxis.set_major_formatter(PCT)
+
+for i,v in enumerate(r.values): ax[1].text(i, v, f"{v:.1%}", ha="center", va="bottom")
+
+plt.tight_layout(); 
+plt.show()
+```
+
+**Note:**
+
+- Only about 1 in 60 touches wins a foul. That skew is why we lean on ranking and lift instead of plain accuracy for the whole project.
+
+- Winning a loose ball (a recovery) draws a foul more than twice as often as receiving a pass — loose balls are usually messy, contested moments where a defender is more likely to catch you.
+
+## Situational structure
+
+The things a viewer would read before the touch: **pressure**, the **play pattern** (how the move started), and the player's **position**.
+
+```{python}
+# foul-won rate across three key situation features
+
+def rate_by(col, values):
+    return gains.groupby(col)["label"].mean().reindex(values)
+
+fig, ax = plt.subplots(1, 3, figsize=(14, 3.9))
+
+pr = gains.groupby(gains["under_pressure"].fillna(False))["label"].mean()
+ax[0].bar(["no pressure","under pressure"], pr.reindex([False, True]).values, color=[NAVY, RUST])
+ax[0].axhline(base_rate, color=GREY, ls="--"); ax[0].set_title("by pressure at the touch")
+ax[0].set_ylabel("P(foul won)"); ax[0].yaxis.set_major_formatter(PCT)
+
+pp = gains.groupby("play_pattern.name")["label"].mean().sort_values(ascending=False).head(6)
+ax[1].bar(range(len(pp)), pp.values, color=NAVY); ax[1].axhline(base_rate, color=GREY, ls="--")
+ax[1].set_xticks(range(len(pp))); ax[1].set_xticklabels(pp.index, rotation=35, ha="right", fontsize=8)
+ax[1].set_title("by play pattern"); ax[1].yaxis.set_major_formatter(PCT)
+
+def pos_group(p):
+    if not isinstance(p, str): return "Unknown"
+    q = p.lower()
+    if "goalkeeper" in q: return "GK"
+    if "back" in q: return "DEF"
+    if any(k in q for k in ["forward","striker","wing"]): return "FWD"
+    return "MID"
+
+pg = gains["position.name"].map(pos_group)
+pgr = gains.assign(pg=pg).groupby("pg")["label"].mean().reindex(["GK","DEF","MID","FWD"])
+ax[2].bar(pgr.index, pgr.values, color=GREEN); ax[2].axhline(base_rate, color=GREY, ls="--")
+ax[2].set_title("by position"); ax[2].yaxis.set_major_formatter(PCT)
+
+plt.tight_layout(); 
+plt.show()
+```
+
+**Note:**
+
+- Pressure is the single strongest signal: a foul is basically a defender's failed challenge, so the touches taken under pressure are exactly the ones that draw them.
+
+- Counter-attacks stand out because defenders are scrambling back and off-balance. Position lines up with intuition too — attacking players get fouled far more than keepers and defenders.
+
+## Where fouls are won
+
+```{python}
+# turn the "x, y" text into numbers, then map the foul rate across the pitch
+
+xy = ev["location"].astype(str).str.strip("[]").str.split(",", expand=True)
+ev["x"] = pd.to_numeric(xy[0], errors="coerce")
+ev["y"] = pd.to_numeric(xy[1], errors="coerce")
+gains = gains.merge(ev[["row","x","y"]], on="row", how="left")
+
+def draw_pitch(ax):
+    ax.plot([0,0,120,120,0], [0,80,80,0,0], c="black", lw=1)
+    ax.plot([60,60], [0,80], c="black", lw=1)
+    for a,b in [(0,18),(102,120)]: ax.plot([a,b,b,a], [18,18,62,62], c="black", lw=1)
+    for a,b in [(0,6),(114,120)]:  ax.plot([a,b,b,a], [30,30,50,50], c="black", lw=1)
+    ax.add_patch(plt.Circle((60,40),10, color="black", fill=False, lw=1))
+    ax.add_patch(Arc((12,40),20,20, theta1=-65, theta2=65, color="black", lw=1))
+    ax.add_patch(Arc((108,40),20,20, theta1=115, theta2=245, color="black", lw=1))
+    ax.set_xlim(-3,123); ax.set_ylim(-4,84); ax.set_aspect("equal"); ax.axis("off")
+    ax.annotate("", xy=(96,-2), xytext=(24,-2), arrowprops=dict(arrowstyle="-|>", color="black"))
+    ax.text(60,-3.4,"direction of attack", ha="center", fontsize=9)
+
+def pitch_heatmap(x, y, values, title, label, nx=24, ny=16, min_n=40):
+    xb = np.linspace(0,120,nx+1); yb = np.linspace(0,80,ny+1)
+    ix = np.clip(np.digitize(x, xb)-1, 0, nx-1); iy = np.clip(np.digitize(y, yb)-1, 0, ny-1)
+    tot = np.zeros((nx,ny)); acc = np.zeros((nx,ny))
+    np.add.at(tot, (ix,iy), 1); np.add.at(acc, (ix,iy), values)
+    grid = np.where(tot >= min_n, acc/tot, np.nan)
+    fig, ax = plt.subplots(figsize=(11,7)); draw_pitch(ax)
+    pc = ax.imshow(grid.T*100, extent=[0,120,0,80], origin="lower", cmap="magma",
+                   alpha=0.85, vmax=np.nanpercentile(grid*100, 97))
+    plt.colorbar(pc, ax=ax, shrink=0.7, label=label); ax.set_title(title); plt.show()
+
+m = gains.dropna(subset=["x","y"])
+
+pitch_heatmap(m["x"].values, m["y"].values, m["label"].values,
+              "Foul-won rate by pitch location (cells with 40+ touches)",
+              "foul-won rate per touch (%)")
+```
+
+**Note:**
+
+- The hot zones are the middle third and the wide channels just outside the box. That is where wingers try to turn defenders and where a mistimed challenge becomes a free-kick in a dangerous spot.
+
+- Inside the penalty box is cold. A foul there is a penalty, so referees give fewer of them and defenders are more careful — a real football effect, visible straight from the data.
+
+## Player identity and game context
+
+```{python}
+# some players simply draw more fouls; and the rate drifts with width and match time
+
+fig, ax = plt.subplots(1, 3, figsize=(14, 3.9))
+
+pf = gains.groupby("player.id")["label"].agg(["mean","size"]); pf = pf[pf["size"] >= 200]
+ax[0].hist(pf["mean"], bins=30, color=NAVY, edgecolor="w")
+ax[0].axvline(base_rate, color=RUST, ls="--", label=f"league avg {base_rate:.1%}")
+ax[0].set_title("Foul-won rate varies by player"); ax[0].set_xlabel("player's foul-won rate")
+ax[0].set_ylabel("# players (200+ touches)"); ax[0].legend(fontsize=8)
+ax[0].xaxis.set_major_formatter(PCT)
+
+d2t = np.minimum(gains["y"], 80 - gains["y"])
+wb = pd.cut(d2t, [0,5,10,15,20,40])
+wr = gains.groupby(wb)["label"].mean()
+ax[1].plot(range(len(wr)), wr.values, "o-", color=RUST); ax[1].axhline(base_rate, color=GREY, ls="--")
+ax[1].set_xticks(range(len(wr))); ax[1].set_xticklabels([str(i) for i in wr.index], rotation=20, fontsize=8)
+ax[1].set_title("Wider = more fouls"); ax[1].set_xlabel("metres from nearest touchline")
+ax[1].yaxis.set_major_formatter(PCT)
+
+tb = pd.cut(gains["minute"], [0,15,30,45,60,75,95])
+tr = gains.groupby(tb)["label"].mean()
+ax[2].plot(range(len(tr)), tr.values, "o-", color=GREEN); ax[2].axhline(base_rate, color=GREY, ls="--")
+ax[2].set_xticks(range(len(tr))); ax[2].set_xticklabels([str(i) for i in tr.index], rotation=20, fontsize=8)
+ax[2].set_title("Slightly more late in games"); ax[2].set_xlabel("match minute")
+ax[2].yaxis.set_major_formatter(PCT)
+plt.tight_layout(); plt.show()
+```
+
+**Note:**
+
+- Foul-won rates run from near zero to several times the average across players. Simply knowing *who has the ball* tells you a lot, which is why a per-player tendency feature is worth building.
+
+- Play gets fouled more the closer it is to a touchline, and a little more late in games. Each effect is small, but a model can add them all up.
+
+# Feature Engineering
+
+We build two kinds of features, all knowable **at the moment of the touch**.
+
+**(A) Situation** — where on the pitch, how the ball was gained, whether under pressure, the play pattern, the position, how deep into the possession, and the game clock.
+
+**(B) History (prior form)** — how often this player has won fouls *so far this season*, built so a row never sees its own or any future touch:
+
+| Built from | Feature | How |
+|---|---|---|
+| event log | the incoming pass (length, angle, height, body part) | copied from the pass that reached him |
+| event log | player's season-to-date foul-won rate | expanding average, current touch removed, smoothed |
+
+```{python}
+# one function that adds every feature; assumes the data is already in time order
+
+def add_features(gains, ev):
+    # --- incoming pass: carry the most recent Pass forward within a match ---
+    ev = ev.copy()
+    ev["is_pass"] = ev["type.name"] == "Pass"
+    ev["prev_pass"] = np.where(ev["is_pass"], ev["row"], np.nan)
+    ev["prev_pass"] = ev.groupby("match_id")["prev_pass"].ffill()
+    pass_cols = ["pass.length","pass.angle","pass.height.name","pass.body_part.name","under_pressure"]
+    src = ev.set_index("row")[pass_cols]
+    for c in pass_cols:
+        ev["in_"+c] = ev["prev_pass"].map(src[c])
+
+    # --- how deep into the team's possession this touch is ---
+    ev["poss_key"] = ev["match_id"].astype(str) + "_" + ev["possession"].astype(str)
+    ev["evt_in_poss"] = ev.groupby("poss_key").cumcount()
+
+    # merge only the NEW columns onto the gains (gains already has x, y and the situation cols)
+    add = ["row","evt_in_poss","in_pass.length","in_pass.angle",
+           "in_pass.height.name","in_pass.body_part.name","in_under_pressure"]
+    d = gains.merge(ev[add], on="row", how="left")
+
+    # --- simple derived features ---
+    d["gain_type"]        = d["type.name"].map({"Ball Receipt*":"receipt","Ball Recovery":"recovery"})
+    d["under_pressure"]   = d["under_pressure"].fillna(False).astype(int)
+    d["in_under_pressure"] = d["in_under_pressure"].fillna(False).astype(int)
+    d["dist_to_goal"]     = np.hypot(120 - d["x"], 40 - d["y"])
+    d["dist_to_touchline"] = np.minimum(d["y"], 80 - d["y"])
+    d["attacking_third"]  = (d["x"] >= 80).astype(int)
+    d["in_box"]           = ((d["x"] >= 102) & (d["y"].between(18,62))).astype(int)
+    d["central"]          = d["y"].between(26.67, 53.33).astype(int)
+    d["minute_clock"]     = (d["period"]-1)*45 + d["minute"]
+    d["pos_group"]        = d["position.name"].map(pos_group)
+
+    # incoming-pass numbers only make sense for a received pass, not a recovery
+    for c in ["in_pass.length","in_pass.angle"]:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    d.loc[d["gain_type"]=="recovery",
+          ["in_pass.length","in_pass.angle","in_pass.height.name","in_pass.body_part.name"]] = np.nan
+    return d
+
+df = add_features(gains, ev)
+
+# season-to-date player foul-won rate (leakage-safe, smoothed)
+df["player_rate"] = expanding_rate(df, "player.id", df["label"], CONFIG["SHRINK"])
+
+del ev, gains                                 # free memory; we are done with the raw feed
+
+NUM = ["x","y","dist_to_goal","dist_to_touchline","evt_in_poss","minute_clock",
+       "in_pass.length","in_pass.angle","player_rate"]
+BIN = ["under_pressure","in_under_pressure","attacking_third","in_box","central"]
+CAT = ["gain_type","pos_group","play_pattern.name","in_pass.height.name","in_pass.body_part.name"]
+print(f"{len(NUM)} numeric + {len(BIN)} yes/no + {len(CAT)} category features")
+```
+
+**Note:**
+
+- The player-rate feature is a running season-to-date average that stops at the previous touch and is pulled toward the league average when a player has few touches. A row can never see its own foul.
+
+- Early in the season these rates are mostly the league average because there is little history yet; they sharpen as games pile up.
+
+# Modeling
+
+## Methodology
+
+This is a **probability problem**: for a touch with features $x$, estimate $P(\text{foul won}\mid x)$.
+
+Logistic regression models it directly as
+
+$$
+P(\text{foul won}\mid x) = \frac{1}{1 + \exp\!\big(-\beta_0 - \beta^\top x\big)},
+$$
+
+and tree models (decision tree, random forest, gradient boosting) estimate the same probability while finding interactions on their own — for example *under pressure **and** on a counter **and** out wide*.
+
+**Validation.** We are predicting the future, so we test on the future. We sort matches by date and **train on the earlier 80% of matchdays, then test on the most recent 20%**. A random split would put near-identical touches from the same match on both sides and make the score look better than it is.
+
+```{python}
+# split by date: early matches train, late matches test
+
+md = matches.drop_duplicates("match_id").set_index("match_id")["match_date"]
+df["match_date"] = df["match_id"].map(md)
+cut = np.sort(df["match_date"].unique())[int(len(df["match_date"].unique()) * (1-CONFIG["TEST_FRACTION"]))]
+
+train_df = df[df["match_date"] < cut].copy()
+test_df  = df[df["match_date"] >= cut].copy()
+
+fit_df = train_df
+if CONFIG["TRAIN_SAMPLE"] and len(train_df) > CONFIG["TRAIN_SAMPLE"]:
+    fit_df = train_df.sample(CONFIG["TRAIN_SAMPLE"], random_state=RNG)
+
+print(f"Split date: {cut}")
+print(f"Train: {len(train_df):,} touches ({train_df.label.mean():.2%} fouls) up to {train_df.match_date.max()}")
+print(f"Test : {len(test_df):,} touches ({test_df.label.mean():.2%} fouls) from {test_df.match_date.min()}")
+print(f"Fitting on {len(fit_df):,} touches; scoring on {len(test_df):,}.")
+```
+
+```{python}
+# one preprocessor for the models: fill gaps, scale numbers, one-hot the categories
+
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
+from sklearn.metrics import (roc_auc_score, average_precision_score, log_loss,
+                             roc_curve, precision_recall_curve)
+from sklearn.calibration import calibration_curve
+
+def make_preprocessor(scale=False):
+    steps = [("impute", SimpleImputer(strategy="median"))] + ([("scale", StandardScaler())] if scale else [])
+    return ColumnTransformer([("num", Pipeline(steps), NUM + BIN),
+        ("cat", OneHotEncoder(handle_unknown="ignore", min_frequency=50), CAT)])
+
+Xtr, Xte = fit_df[NUM+BIN+CAT], test_df[NUM+BIN+CAT]
+ytr, yte = fit_df["label"].values, test_df["label"].values
+```
+
+## Models
+
+We add complexity one rung at a time, so each step answers "did that buy anything?": a flat baseline, then a smarter baseline that just plays each player's own tendency, then logistic regression, a single tree, a random forest, gradient boosting, and finally an average of the three strongest.
+
+Because fouls are rare, we score each model on three things: **AUC** (does it rank fouls above non-fouls?), **PR-AUC** (precision on the rare class, versus the 1.6% base), and **log-loss** (are the probabilities honest?). We also report **capture@10%** — the share of all real fouls that land in the model's top 10% of touches.
+
+```{python}
+# fit each model and record the same four numbers for all of them
+
+RESULTS = []
+def record(name, proba):
+    order = np.argsort(-proba)
+    top10 = order[:max(1, int(0.10*len(proba)))]
+    RESULTS.append({"model": name,
+        "AUC": roc_auc_score(yte, proba),
+        "PR_AUC": average_precision_score(yte, proba),
+        "log_loss": log_loss(yte, proba, labels=[0,1]),
+        "capture@10%": yte[top10].sum() / yte.sum()})
+    r = RESULTS[-1]
+    print(f"{name:26s}  AUC {r['AUC']:.3f} | PR-AUC {r['PR_AUC']:.3f} | "
+          f"logloss {r['log_loss']:.3f} | capture@10% {r['capture@10%']:.1%}")
+
+def fit_proba(est, scale=False):
+    pipe = Pipeline([("prep", make_preprocessor(scale)), ("clf", est)]).fit(Xtr, ytr)
+    return pipe, pipe.predict_proba(Xte)[:, 1]
+
+# (1) flat baseline: predict the base rate for everyone
+record("Baseline: base rate", np.full(len(yte), ytr.mean()))
+
+# (2) smarter baseline: play each player's own season-to-date rate
+record("Baseline: player rate", test_df["player_rate"].fillna(ytr.mean()).clip(1e-4, .999).values)
+
+# (3)-(6) learned models
+logreg, p_lr  = fit_proba(LogisticRegression(max_iter=300, class_weight="balanced"), scale=True); record("Logistic regression", p_lr)
+
+tree,   p_tr  = fit_proba(DecisionTreeClassifier(max_depth=8, min_samples_leaf=400, random_state=RNG)); record("Decision tree", p_tr)
+
+rf,     p_rf  = fit_proba(RandomForestClassifier(n_estimators=80, max_depth=14, min_samples_leaf=60,
+                                                 n_jobs=CONFIG["N_JOBS"], random_state=RNG)); record("Random forest", p_rf)
+hgb,    p_hgb = fit_proba(HistGradientBoostingClassifier(max_iter=300, learning_rate=0.06,
+                          max_leaf_nodes=48, l2_regularization=1.0, random_state=RNG)); record("Gradient boosting", p_hgb)
+
+# (7) average the three strongest (gradient boosting weighted double)
+p_ens = (p_lr + p_rf + 2*p_hgb) / 4.0
+record("Ensemble (avg)", p_ens)
+```
+
+```{python}
+# the ladder as a table, sorted by ranking quality
+
+board = pd.DataFrame(RESULTS).sort_values("AUC", ascending=False).reset_index(drop=True)
+board.round(4)
+```
+
+# Evaluation
+
+We look at the same held-out late-season touches through a few plain lenses: how each model ranks, whether the probabilities can be trusted, and where the signal comes from.
+
+## Results — one rung at a time
+
+**Baseline: base rate.** The floor. It gives every touch the same 1.6% and so ranks nothing — AUC 0.50. Everything has to beat this.
+
+**Baseline: player rate.** Before any real model, just play each player's own season-to-date foul rate. That alone ranks touches clearly better than chance, which tells us *who has the ball* is a big part of the story — the same lesson as the EDA.
+
+**Logistic regression.** The first real model and a clear step up. Given location, pressure, gain type, and the player rate, a simple linear model already captures most of the available signal, and it is the easiest to explain.
+
+**Decision tree.** A single tree lands around the logistic model but a touch noisier. On its own a tree over-fits a target this random, which is why the forest and boosting below do better.
+
+**Random forest.** Averaging many trees smooths that noise and picks up interactions the linear model cannot, nudging the ranking and probability quality up.
+
+**Gradient boosting.** The strongest single model. It builds in small corrective steps, which suits a rare, noisy target, giving the best AUC / PR-AUC and the best log-loss.
+
+**Ensemble (avg).** Averaging logistic, forest, and boosting is the steadiest of the group and ties the best scores. Blending mostly buys stability rather than a big jump.
+
+**Short version:** the big gains are from "flat baseline" to "play the player's rate" and then to the first real model. After that the models are bunched, boosting is best, and the ensemble is the most reliable.
+
+```{python}
+# the model ladder, drawn
+
+order = board.sort_values("AUC")
+cols = [GREY if m.startswith("Baseline") else NAVY for m in order.model]
+
+fig, ax = plt.subplots(figsize=(8.5, 4))
+
+ax.barh(order.model, order.AUC, color=cols)
+ax.axvline(0.5, color=RUST, ls="--", label="no-skill (0.50)")
+ax.set_xlim(0.45, order.AUC.max()+0.03); ax.set_xlabel("test AUC (higher = ranks fouls better)")
+ax.set_title("Model ladder — ranking quality"); ax.legend(loc="lower right")
+
+for y,v in enumerate(order.AUC): ax.text(v+0.002, y, f"{v:.3f}", va="center", fontsize=9)
+
+plt.tight_layout(); plt.show()
+```
+
+## Are the probabilities honest, and do they point at the right touches?
+
+Two plain checks on the best model. The **reliability curve** asks: when it says 5%, does a foul really happen about 5% of the time? The **lift chart** sorts touches into ten equal groups by predicted probability and shows the actual foul rate in each — a good model should stack the real fouls into the top group.
+
+```{python}
+
+best_name = board[~board.model.str.startswith("Baseline")].iloc[0]["model"]
+
+best = {"Logistic regression":p_lr, "Decision tree":p_tr, "Random forest":p_rf,
+        "Gradient boosting":p_hgb, "Ensemble (avg)":p_ens}[best_name]
+
+print("Best model:", best_name)
+
+fig, ax = plt.subplots(1, 2, figsize=(12.5, 4.4))
+
+frac, mean = calibration_curve(yte, best, n_bins=10, strategy="quantile")
+
+ax[0].plot([0,frac.max()], [0,frac.max()], "--", color=GREY, label="perfect")
+ax[0].plot(mean, frac, "o-", color=RUST, label=best_name)
+ax[0].set_title("Reliability — predicted vs actual"); ax[0].set_xlabel("predicted probability")
+ax[0].set_ylabel("actual foul-won rate"); ax[0].legend()
+ax[0].xaxis.set_major_formatter(PCT); ax[0].yaxis.set_major_formatter(PCT)
+
+dec = pd.qcut(pd.Series(best), 10, labels=False, duplicates="drop")
+
+lift = pd.Series(yte).groupby(dec.values).mean()*100
+
+ax[1].bar(lift.index, lift.values, color=sns.color_palette("magma", len(lift)))
+ax[1].axhline(base_rate*100, color=GREY, ls="--", label=f"base rate {base_rate:.1%}")
+ax[1].set_title("Foul rate by predicted-probability group"); ax[1].set_xlabel("group (9 = highest)")
+ax[1].set_ylabel("actual foul-won rate (%)"); ax[1].legend()
+
+plt.tight_layout(); 
+plt.show()
+
+print(f"Top group wins fouls at {lift.iloc[-1]:.1f}% vs {lift.iloc[0]:.2f}% in the bottom group.")
+```
+
+**Note:**
+
+- The reliability points sit close to the diagonal, so the probabilities can be read at face value.
+
+- The top group draws fouls many times more often than the bottom. Even though no single touch is a sure thing, the model reliably sorts the dangerous touches to the top — which is what a foul-drawing metric needs.
+
+## What the model uses
+
+```{python}
+# permutation importance: shuffle one feature and see how much the ranking drops
+
+from sklearn.inspection import permutation_importance
+
+samp = Xte.sample(6000, random_state=RNG); ysamp = test_df.loc[samp.index, "label"]
+
+pi = permutation_importance(hgb, samp, ysamp, n_repeats=3, random_state=RNG,
+                            scoring="roc_auc", n_jobs=CONFIG["N_JOBS"])
+
+imp = pd.Series(pi.importances_mean, index=NUM+BIN+CAT).sort_values(ascending=False).head(12)
+
+fig, ax = plt.subplots(figsize=(8, 5))
+
+imp[::-1].plot(kind="barh", ax=ax, color=GREEN)
+
+ax.set_title("What drives the model (top 12) — gradient boosting")
+ax.set_xlabel("drop in AUC when the feature is shuffled")
+
+plt.tight_layout(); plt.show()
+```
+
+**Note:**
+
+- The order matches the EDA: the player's own foul rate and being under pressure come first, then the play pattern and pitch location, then how the ball was gained. The model leans on the same things a viewer would.
+
+## The model's pitch map
+
+We can also freeze the context (an under-pressure midfield receipt in open play) and sweep the model across every location — the same idea as the earlier heatmap, but now a smooth, model-based surface.
+
+```{python}
+# predicted foul chance across the pitch for one fixed situation
+
+gx, gy = np.meshgrid(np.linspace(2,118,60), np.linspace(2,78,40))
+
+grid = pd.DataFrame({"x": gx.ravel(), "y": gy.ravel()})
+grid["dist_to_goal"] = np.hypot(120-grid.x, 40-grid.y)
+grid["dist_to_touchline"] = np.minimum(grid.y, 80-grid.y)
+grid["attacking_third"] = (grid.x>=80).astype(int)
+grid["in_box"] = ((grid.x>=102) & grid.y.between(18,62)).astype(int)
+grid["central"] = grid.y.between(26.67,53.33).astype(int)
+grid["evt_in_poss"] = int(train_df.evt_in_poss.median())
+grid["minute_clock"] = int(train_df.minute_clock.median())
+grid["in_pass.length"] = np.nan; grid["in_pass.angle"] = np.nan
+grid["player_rate"] = base_rate
+grid["under_pressure"] = 1; grid["in_under_pressure"] = 0
+grid["gain_type"] = "receipt"; grid["pos_group"] = "MID"; grid["play_pattern.name"] = "Regular Play"
+grid["in_pass.height.name"] = np.nan; grid["in_pass.body_part.name"] = np.nan
+
+for c in CAT: grid[c] = grid[c].astype(object)   # keep category columns as text, not float-NaN
+
+grid_p = hgb.predict_proba(grid[NUM+BIN+CAT])[:, 1].reshape(gx.shape)
+
+fig, ax = plt.subplots(figsize=(11,7)); draw_pitch(ax)
+pc = ax.contourf(gx, gy, grid_p*100, levels=14, cmap="magma", alpha=0.85)
+
+plt.colorbar(pc, ax=ax, shrink=0.7, label="predicted foul-won probability (%)")
+
+ax.set_title("Model-predicted foul chance\n(under-pressure midfield receipt, open play)")
+plt.show()
+```
+
+**Note:**
+
+- The model's map matches the raw data: hottest in the wide areas just outside the box, coolest deep in the middle and inside the penalty area — but now it is a smooth probability we can attach to any touch and any situation.
+
+## Who draws the most fouls? (a sanity check)
+
+```{python}
+# average the model's probability per player on the test set
+
+test_df = test_df.assign(pred=best)
+
+board_p = (test_df.groupby("player.name")
+                  .agg(touches=("label","size"), fouls_won=("label","sum"),
+                       actual_rate=("label","mean"), model_rate=("pred","mean"))
+                  .query("touches >= 120").sort_values("model_rate", ascending=False))
+
+board_p.head(12).assign(actual_rate=lambda d:(d.actual_rate*100).round(2),
+                        model_rate=lambda d:(d.model_rate*100).round(2))
+```
+
+**Note:**
+
+- The players the model rates highest are recognised dribblers and forwards — the kind who get fouled a lot. That face-check is reassuring: the probabilities line up with what we know about these players.
+
+# Conclusions, Limitations & Next Steps
+
+**What we built.** A leakage-safe pipeline that turns the picture *before* a touch — plus each player's recent form — into a calibrated chance of winning a foul. The best model clearly beats the baseline: it ranks touches well (**AUC ≈ 0.80**), its probabilities are honest, and its top 10% of touches capture a large share of all the real fouls.
+
+**Why the numbers sit where they do.** Winning a foul depends heavily on a defender's split-second choice, which is not in the data. So there is a real ceiling on a pre-touch model, and a solid lift over the baseline — rather than high accuracy — is the right outcome here.
+
+**Limitations.**
+
+- One season only, so we cannot see how a player's foul-drawing changes year to year.
+
+- No tracking data, so "under pressure" is a rough stand-in for the real distance and angle of the nearest defender, which is what actually causes fouls.
+
+- The player-rate feature is a simple season-to-date average; it does not adjust for the specific opponent or in-game changes.
+
+- Early-season touches start from the league average because there is no history yet.
+
+**Where I'd go next.**
+
+1. **Player × zone tendencies** with a little shrinkage — likely the biggest single gain, replacing one overall rate with area-specific ones.
+
+2. **Value-weighted fouls** — score a foul won in a dangerous spot (a free-kick near the box) higher than a routine one, using set-piece value.
+
+3. **Referee and game-state features** — some referees whistle more, and score/red-card situations change how teams press.
+
+4. **Sequence models** over the possession to catch build-up patterns that simple features miss, plus multi-season training with proper time-based validation.

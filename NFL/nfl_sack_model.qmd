@@ -1,0 +1,801 @@
+---
+title: "Predicting Sack Probability on NFL Pass Plays"
+subtitle: "Data Science Project"
+author: "Faizan Khan"
+date: today
+format:
+  html:
+    toc: true
+    toc-location: left
+    toc-depth: 3
+    toc-title: "Contents"
+    theme: cosmo
+    code-fold: false
+    code-overflow: wrap
+    embed-resources: true
+    fig-width: 9
+    fig-height: 5
+    df-print: paged
+    page-layout: full
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+```{=html}
+<style>
+.quarto-title-block .quarto-title .title { color:#0b2545; }
+h1, h2 { color:#0b2545; border-bottom:2px solid #e3e8ef; padding-bottom:4px; }
+h3 { color:#13315c; }
+.red-header { color:#c1432a; font-weight:800; letter-spacing:.5px; }
+.answer { color:#c1432a; font-weight:700; }
+#nfl-logo { position:fixed; top:8px; left:10px; height:74px; z-index:1000; opacity:.95; }
+body { font-size:15px; }
+table { font-size:13px; }
+</style>
+<img id="nfl-logo"
+     src="https://upload.wikimedia.org/wikipedia/en/a/a2/National_Football_League_logo.svg"
+     alt="NFL logo">
+```
+
+<h1 class="red-header">Executive Summary</h1>
+
+**Objective.** Estimate the probability that the next **pass play** ends in a **sack**, using NFL play-by-play from the 2021–23 seasons.
+
+**Observations / Findings:**
+
+- Sacks are rare. They happen on about **6.4%** of dropbacks — roughly 1 in 16.
+
+- The best model, a calibrated gradient-boosted tree, reaches **ROC-AUC ≈ 0.61** and **PR-AUC ≈ 0.10**, against a baseline of 0.067.
+
+- When we rank dropbacks by predicted risk, the riskiest 10% are sacked about **13%** of the time, while the safest 10% are sacked only about **4%**. That is roughly a **2× lift** over the base rate, and about **3×** between the top and bottom groups.
+
+- The biggest drivers are the obvious passing situations — `xpass`, down, distance, and game script. 
+    
+    - On top of that, recent form helps: how often an offense has been giving up sacks, how often the quarterback has been sacked, and how much pressure the defense has been generating.
+
+**Bottom line :** 
+
+- Most of what decides a sack happens after the snap — the protection call, how long the quarterback holds the ball, and the matchups up front — and none of that is in this data. 
+
+- What we can do well is turn the pre-snap picture into a reliable risk score that clearly beats the base rate and points to the plays most likely to end in a sack.
+
+---
+
+# Setup and Data
+
+We use three seasons of nflverse play-by-play data, 2021 through 2023. We also have data to identify who was actually on the field: weekly passing and defensive splits, snap counts, and rosters.
+
+```{python}
+# imports & global plot style
+
+import os, warnings, numpy as np, pandas as pd
+import matplotlib.pyplot as plt, matplotlib.ticker as mtick
+
+warnings.filterwarnings("ignore")
+pd.set_option("display.float_format", lambda v: f"{v:,.4f}")
+
+# defining a small, consistent visual identity
+
+NAVY, RUST, GREEN, GOLD, GREY = "#1f3a5f", "#c1432a", "#1a936f", "#f5c518", "#9aa0a6"
+
+plt.rcParams.update({
+    "figure.dpi": 110, "figure.figsize": (9, 4.6), "font.size": 10,
+    "axes.grid": True, "grid.alpha": .25, "axes.spines.top": False, "axes.spines.right": False,
+    "axes.titlesize": 12, "axes.titleweight": "bold",
+})
+
+# one place to set the data folder (set NFL_DATA to override; default = same folder)
+DATA  = os.environ.get("NFL_DATA", ".").rstrip("/") + "/"
+YEARS = [2021, 2022, 2023]
+PCT   = mtick.PercentFormatter(1)        # reusable percent-axis formatter
+
+print("Reading data from:", os.path.abspath(DATA))
+```
+
+```{python}
+# helper functions 
+
+def lag_rate(tw, num, den):
+    """Season-to-date ratio num/den that EXCLUDES the current game (no leakage).
+    Adds up everything within (key, season), subtracts the current row, then aligns
+    back to the original order. So week W only ever sees weeks < W."""
+
+    tw = tw.sort_values(["key", "season", "week"])
+    g  = tw.groupby(["key", "season"])
+
+    prior_num = g[num].cumsum() - tw[num]
+    prior_den = g[den].cumsum() - tw[den]
+
+    return (prior_num / prior_den.replace(0, np.nan)).reindex(tw.index)
+
+
+def lag_mean(tw, col):
+    """Same idea, but an expanding average of `col`, shifted back by one game."""
+
+    tw = tw.sort_values(["key", "season", "week"])
+
+    return (tw.groupby(["key", "season"])[col]
+              .apply(lambda s: s.expanding().mean().shift(1))
+              .reset_index(level=[0, 1], drop=True).reindex(tw.index))
+
+
+def labelled_bars(ax, cats, vals, color, fmt="{:.1%}", rotate=0):
+    """Bar chart with value labels on top — keeps the EDA chunks short."""
+
+    ax.bar(cats, vals, color=color, alpha=.9)
+
+    for i, v in enumerate(vals):
+        ax.text(i, v, fmt.format(v), ha="center", va="bottom", fontsize=8)
+
+    if rotate:
+        ax.tick_params(axis="x", labelrotation=rotate)
+
+    return ax
+```
+
+## Defining the modeling population
+
+A **pass play** is defined as a **QB dropback** (`qb_dropback == 1`) — the standard nflverse way of saying "the offense intended to throw."
+
+We drop kneels, spikes and aborted plays, and require the `sack` and `down` fields to be present.
+
+The **target** is the binary `sack` flag.
+
+```{python}
+
+PBP_COLS = ['game_id','season','week','season_type','posteam','defteam','qb_dropback','sack','qb_scramble',
+ 'qb_spike','qb_kneel','aborted_play','down','ydstogo','yardline_100','goal_to_go','shotgun','no_huddle','qtr',
+ 'game_seconds_remaining','half_seconds_remaining','score_differential','wp','vegas_wp','posteam_timeouts_remaining',
+ 'defteam_timeouts_remaining','spread_line','total_line','roof','surface','temp','wind','div_game','xpass',
+ 'passer_player_id','posteam_type','drive','ep','qb_hit']
+
+DATA = "/Users/sportsanalyst/Desktop/Swish Analytics/NFL/"
+
+pbp = pd.concat(
+    [pd.read_csv(DATA + f'play_by_play_{y}.csv', usecols=PBP_COLS, low_memory=False) for y in YEARS],
+    ignore_index=True
+)
+
+is_db = ((pbp.qb_dropback==1) & (pbp.qb_kneel!=1) & (pbp.qb_spike!=1) & (pbp.aborted_play!=1)
+         & pbp.sack.notna() & pbp.down.notna())
+
+db = pbp[is_db].copy()
+
+print(f"Raw plays loaded ......... {len(pbp):,}")
+print(f"Dropback population ...... {len(db):,}")
+print(f"Sacks .................... {int(db.sack.sum()):,}")
+print(f"Overall sack rate ........ {db.sack.mean():.4f}")
+
+db.groupby('season').sack.agg(dropbacks='size', sack_rate='mean')
+
+```
+
+# Exploratory Data Analysis
+
+## Class balance & data quality
+
+```{python}
+
+fig, ax = plt.subplots(1, 2, figsize=(11, 3.8))
+
+vc = db.sack.value_counts().sort_index()
+labelled_bars(ax[0], ['No sack','Sack'], vc.values/len(db), [GREY, RUST])
+ax[0].set_title('Class balance — sacks are rare'); ax[0].yaxis.set_major_formatter(PCT)
+
+miss = (db[['yardline_100','ydstogo','score_differential','wp','xpass','spread_line',
+            'total_line','temp','wind','surface']].isna().mean()*100).sort_values()
+
+ax[1].barh(miss.index, miss.values, color=NAVY)
+ax[1].xaxis.set_major_formatter(mtick.PercentFormatter())
+ax[1].set_title('Missingness by field (% of dropbacks)')
+
+plt.tight_layout(); 
+plt.show()
+
+```
+
+**Note:**
+
+- The target is heavily imbalanced — about 1 sack for every 16 dropbacks. That shapes everything later: accuracy is useless here, and we have to lean on metrics built for rare events.
+
+- `temp` and `wind` are missing about 47% of the time, which is just indoor stadiums. Rather than throw away half the data, we **fill and flag** these (a `temp_missing` indicator) so the model can tell a real reading from a filled one.
+
+## Situational structure of sacks
+
+Four pre-snap angles on sack rate: **down**, **yards-to-go**, `xpass` (nflverse's pre-snap pass-probability model), and game script (score differential).
+
+```{python}
+fig, ax = plt.subplots(2, 2, figsize=(12, 8))
+
+base_rate = db.sack.mean()
+
+g = db.groupby('down').sack.mean()
+labelled_bars(ax[0,0], g.index.astype(int).astype(str), g.values, NAVY)
+ax[0,0].axhline(base_rate, color=RUST, ls='--'); ax[0,0].set_title('Sack rate by down')
+ax[0,0].set_xlabel('down'); ax[0,0].yaxis.set_major_formatter(PCT)
+
+db['ytg_bkt'] = pd.cut(db.ydstogo, [0,2,4,6,8,10,15,99], labels=['1-2','3-4','5-6','7-8','9-10','11-15','16+'])
+g = db.groupby('ytg_bkt').sack.mean()
+ax[0,1].plot(g.index.astype(str), g.values, 'o-', color=GREEN); ax[0,1].axhline(base_rate, color=RUST, ls='--')
+ax[0,1].set_title('Sack rate by yards-to-go'); ax[0,1].set_xlabel('yards to go'); ax[0,1].yaxis.set_major_formatter(PCT)
+
+db['xpass_bkt'] = pd.cut(db.xpass, np.linspace(0,1,11))
+g = db.groupby('xpass_bkt').sack.mean()
+ax[1,0].plot(range(len(g)), g.values, 'o-', color=NAVY); ax[1,0].axhline(base_rate, color=RUST, ls='--')
+ax[1,0].set_xticks(range(len(g))); ax[1,0].set_xticklabels([f"{i/10:.1f}" for i in range(10)], rotation=45)
+ax[1,0].set_title('Sack rate by xpass (pre-snap pass likelihood)'); ax[1,0].set_xlabel('xpass'); ax[1,0].yaxis.set_major_formatter(PCT)
+
+db['sd_bkt'] = pd.cut(db.score_differential, [-99,-14,-8,-3,0,3,8,14,99],
+                      labels=['<-14','-14..-8','-8..-3','-3..0','0..3','3..8','8..14','>14'])
+g = db.groupby('sd_bkt').sack.mean()
+ax[1,1].plot(g.index.astype(str), g.values, 'o-', color=GREEN); ax[1,1].axhline(base_rate, color=RUST, ls='--')
+ax[1,1].set_title('Sack rate by score differential (offense - defense)'); ax[1,1].set_xlabel('score differential')
+ax[1,1].tick_params(axis='x', labelrotation=45); ax[1,1].yaxis.set_major_formatter(PCT)
+
+plt.tight_layout(); plt.show()
+```
+
+**Note:**
+
+- Sack rate roughly **doubles** from 1st and 2nd down (~5%) to 3rd down (~9.5%), climbs as yards-to-go grows, and rises steadily with `xpass`.
+
+- Trailing teams get sacked more often. Each effect on its own is small, but they all point the same way, and a model can add them up.
+
+```{python}
+
+# down x yards-to-go interaction
+
+piv = db.pivot_table(index='down', columns='ytg_bkt', values='sack', aggfunc='mean')
+
+fig, ax = plt.subplots(figsize=(9, 3.6))
+im = ax.imshow(piv.values, aspect='auto', cmap='OrRd')
+
+ax.set_xticks(range(len(piv.columns))); ax.set_xticklabels(piv.columns)
+ax.set_yticks(range(len(piv.index)));   ax.set_yticklabels(piv.index.astype(int))
+ax.set_xlabel('yards to go'); ax.set_ylabel('down'); ax.set_title('Sack rate: down x yards-to-go')
+
+for i in range(piv.shape[0]):
+    for j in range(piv.shape[1]):
+        v = piv.values[i,j]
+        if not np.isnan(v):
+            ax.text(j, i, f"{v:.0%}", ha='center', va='center', fontsize=8)
+
+plt.colorbar(im, format=PCT); 
+plt.tight_layout(); 
+plt.show()
+
+```
+
+**Note:**
+
+- **3rd-and-long is the danger zone.** When it is third down with a long way to go, everyone in the building knows a pass is coming, so the defense can rush hard without worrying about the run. This is the strongest situational pattern in the data.
+
+## Formation & tempo
+
+Does *how* the offense lines up change the sack rate? We check shotgun vs. under center, no-huddle vs. huddle, and goal-to-go vs. normal field position.
+
+```{python}
+fig, ax = plt.subplots(1, 3, figsize=(12, 3.6))
+
+for a, (col, lab) in zip(ax, [('shotgun','Shotgun'), ('no_huddle','No-huddle'), ('goal_to_go','Goal-to-go')]):
+    g = db.groupby(col).sack.mean()
+    labelled_bars(a, ['No','Yes'], [g.get(0, np.nan), g.get(1, np.nan)], NAVY)
+    a.axhline(base_rate, color=RUST, ls='--')
+    a.set_title(f'Sack rate — {lab}'); a.yaxis.set_major_formatter(PCT)
+
+plt.tight_layout(); 
+plt.show()
+```
+
+**Note:**
+
+- Shotgun barely moves the needle (6.4% vs. 5.9%) — it is more about offensive style than danger.
+
+- No-huddle is actually a bit **safer** (5.4% vs. 6.5%). Up-tempo offenses throw quickly and catch the defense before it can dial up an exotic rush.
+
+- Goal-to-go is **lower** too (5.5% vs. 6.4%): the field is short, the ball comes out fast, and there is less room for a rush to develop. 
+
+- The learning here is that not every "passing" situation is a sack risk — speed of the throw matters as much as the down.
+
+## Team-level variation
+
+Before building recent-form features, it is worth checking they would carry any signal. Here is each offense's sack rate **allowed** and each defense's sack rate **generated** across the three seasons.
+
+```{python}
+
+dsub = pbp[(pbp.qb_dropback==1)&(pbp.qb_kneel!=1)&(pbp.qb_spike!=1)&(pbp.aborted_play!=1)&pbp.sack.notna()]
+
+team_off = dsub.groupby('posteam').sack.mean().sort_values()
+team_def = dsub.groupby('defteam').sack.mean().sort_values()
+lg = dsub.sack.mean()
+
+fig, ax = plt.subplots(1, 2, figsize=(12, 7))
+
+ax[0].barh(team_off.index, team_off.values, color=NAVY)
+ax[0].axvline(lg, color=RUST, ls='--', label=f'league {lg:.1%}')
+ax[0].set_title('Sack rate ALLOWED by offense'); ax[0].xaxis.set_major_formatter(PCT)
+ax[0].legend(fontsize=8); ax[0].tick_params(labelsize=7)
+
+ax[1].barh(team_def.index, team_def.values, color=GREEN)
+ax[1].axvline(lg, color=RUST, ls='--', label=f'league {lg:.1%}')
+ax[1].set_title('Sack rate GENERATED by defense'); ax[1].xaxis.set_major_formatter(PCT)
+ax[1].legend(fontsize=8); ax[1].tick_params(labelsize=7)
+
+plt.tight_layout(); 
+plt.show()
+```
+
+**Note:**
+
+- The spread between teams is real. The best pass-blocking offenses (KC) give up sacks on under **4%** of dropbacks, while the leakiest (TEN) are up near **9%** — more than double.
+
+- Defenses vary just as much, from around 4.4% to 7.4%. That gap is exactly why the recent-form features in the next section are worth building: who is blocking and who is rushing genuinely matters.
+
+# Feature Engineering
+
+**(A) Pre-snap situational** — down, distance, field position, score, clock, timeouts, shotgun/no-huddle, betting lines (`spread_line`, `total_line` as a proxy for team quality and game script), `xpass`, expected points, and venue (`roof`, `surface`, `temp`, `wind`, home/away).
+
+**(B) Prior-form** — *who is on the field*, built from every supplied file but using **only games before the current one**:
+
+| Source file | Feature(s) | How |
+|---|---|---|
+| `play_by_play` | offense sack- & QB-hit-rate **allowed**, scramble rate, mean `xpass`; defense sack- & QB-hit-rate **generated** | team-week, season-to-date, shifted |
+| `advstats_week_pass` | pressure-rate-allowed, blitz-rate-faced | team-week, season-to-date, shifted |
+| `advstats_week_def` | pressure-rate & blitz-rate generated | team-week, season-to-date, shifted |
+| `play_by_play` (by passer) | QB's own season-to-date sack rate | player-week, shifted |
+| `roster_*` | QB years of experience | season-level |
+| `snap_counts_*` | offensive-line continuity (full-snap O-linemen, prior game) | team-week, shifted |
+
+**Note:**
+
+- Every prior-form feature is an **expanding, season-to-date** average **shifted by one game** (via the `lag_rate` / `lag_mean` helpers), so a row never sees its own or any future outcome.
+
+- Week 1 has no prior to draw on, so it falls back to the league median.
+
+- `advstats_week_rush` and `depth_charts` were reviewed but add little pass-protection signal beyond snap counts, so they are left out to keep noise down.
+
+```{python}
+# team-week aggregates
+
+d = pbp[(pbp.qb_dropback==1)&(pbp.qb_kneel!=1)&(pbp.qb_spike!=1)&(pbp.aborted_play!=1)&pbp.sack.notna()].copy()
+
+off = (d.groupby(['season','week','posteam'])
+         .agg(off_db=('sack','size'), off_sacks=('sack','sum'), off_qbhit=('qb_hit','sum'),
+              off_scr=('qb_scramble','sum'), off_xpass=('xpass','mean'))
+         .reset_index().rename(columns={'posteam':'key'}))
+
+deff = (d.groupby(['season','week','defteam'])
+          .agg(def_db=('sack','size'), def_sacks=('sack','sum'), def_qbhit=('qb_hit','sum'))
+          .reset_index().rename(columns={'defteam':'key'}))
+
+# advanced weekly stats: pressures / blitzes (offense allowed, defense generated)
+
+ap = pd.concat([pd.read_csv(DATA + f'advstats_week_pass_{y}.csv') for y in YEARS])
+
+off = off.merge(ap.groupby(['season','week','team'])
+                  .agg(times_pressured=('times_pressured','sum'), times_blitzed=('times_blitzed','sum'))
+                  .reset_index().rename(columns={'team':'key'}), on=['season','week','key'], how='left')
+
+ad = pd.concat([pd.read_csv(DATA + f'advstats_week_def_{y}.csv') for y in YEARS])
+
+deff = deff.merge(ad.groupby(['season','week','team'])
+                    .agg(def_pressures=('def_pressures','sum'), def_blitzed=('def_times_blitzed','sum'))
+                    .reset_index().rename(columns={'team':'key'}), on=['season','week','key'], how='left')
+
+# turn raw counts into leakage-safe prior-form rates
+
+off['off_sack_rate_allowed']     = lag_rate(off,'off_sacks','off_db')
+off['off_qbhit_rate_allowed']    = lag_rate(off,'off_qbhit','off_db')
+off['off_scramble_rate']         = lag_rate(off,'off_scr','off_db')
+off['off_pressure_rate_allowed'] = lag_rate(off,'times_pressured','off_db')
+off['off_blitz_rate_faced']      = lag_rate(off,'times_blitzed','off_db')
+off['off_xpass_mean']            = lag_mean(off,'off_xpass')
+
+deff['def_sack_rate_gen']        = lag_rate(deff,'def_sacks','def_db')
+deff['def_qbhit_rate_gen']       = lag_rate(deff,'def_qbhit','def_db')
+deff['def_pressure_rate_gen']    = lag_rate(deff,'def_pressures','def_db')
+deff['def_blitz_rate']           = lag_rate(deff,'def_blitzed','def_db')
+
+offm = off[['season','week','key','off_sack_rate_allowed','off_qbhit_rate_allowed','off_scramble_rate',
+            'off_pressure_rate_allowed','off_blitz_rate_faced','off_xpass_mean']]
+
+defm = deff[['season','week','key','def_sack_rate_gen','def_qbhit_rate_gen','def_pressure_rate_gen','def_blitz_rate']]
+
+print("Offense team-week features:", offm.shape, "| Defense:", defm.shape)
+
+```
+
+```{python}
+
+# QB prior sack rate, QB experience, O-line continuity 
+
+# NB: scramble plays null out passer_player_id, so a QB-level scramble rate is NOT
+#     recoverable here -- the team-level off_scramble_rate carries that signal instead.
+
+qb = (d[d.passer_player_id.notna()].groupby(['season','week','passer_player_id'])
+        .agg(qb_db=('sack','size'), qb_sacks=('sack','sum'))
+        .reset_index().rename(columns={'passer_player_id':'key'}))
+
+qb['qb_sack_rate'] = lag_rate(qb, 'qb_sacks', 'qb_db')
+
+qbm = qb[['season','week','key','qb_sack_rate']]
+
+rost = pd.concat([pd.read_csv(DATA + f'roster_{y}.csv', usecols=['season','position','gsis_id','years_exp'])
+                  for y in YEARS])
+
+rost = (rost[rost.position=='QB'][['season','gsis_id','years_exp']]
+        .drop_duplicates(['season','gsis_id']).rename(columns={'gsis_id':'passer_player_id'}))
+
+OL = {'T','G','C','OL','OT','OG'}
+
+sc = pd.concat([pd.read_csv(DATA + f'snap_counts_{y}.csv', usecols=['season','week','team','position','offense_pct'])
+                for y in YEARS])
+
+olg = (sc[sc.position.isin(OL) & (sc.offense_pct>=0.99)].groupby(['season','week','team']).size()
+         .reset_index(name='ol_full').rename(columns={'team':'key'}).sort_values(['key','season','week']))
+
+olg['ol_starters_prev'] = olg.groupby(['key','season'])['ol_full'].shift(1)
+
+olm = olg[['season','week','key','ol_starters_prev']]
+
+print("QB-week features:", qbm.shape, "| O-line continuity:", olm.shape)
+```
+
+```{python}
+# assemble the model matrix
+
+m = (db
+     .merge(offm.rename(columns={'key':'posteam'}), on=['season','week','posteam'], how='left')
+     .merge(defm.rename(columns={'key':'defteam'}), on=['season','week','defteam'], how='left')
+     .merge(qbm.rename(columns={'key':'passer_player_id'}), on=['season','week','passer_player_id'], how='left')
+     .merge(rost, on=['season','passer_player_id'], how='left')
+     .merge(olm.rename(columns={'key':'posteam'}), on=['season','week','posteam'], how='left'))
+
+# cleaning + a couple of derived columns
+
+m['surface']        = m.surface.astype(str).str.strip().replace({'nan':'unknown'})
+m['is_home']        = (m.posteam_type=='home').astype(int)
+m['temp_missing']   = m.temp.isna().astype(int)
+m['temp']           = m.temp.fillna(68)
+m['wind']           = m.wind.fillna(0)
+m['score_diff_abs'] = m.score_differential.abs()
+m['trailing']       = (m.score_differential < 0).astype(int)
+
+LAG = ['off_sack_rate_allowed','off_qbhit_rate_allowed','off_scramble_rate','off_pressure_rate_allowed',
+       'off_blitz_rate_faced','off_xpass_mean','def_sack_rate_gen','def_qbhit_rate_gen',
+       'def_pressure_rate_gen','def_blitz_rate','qb_sack_rate']
+
+for c in LAG:                                            # week-1 league-median fallback
+    m[c] = m[c].fillna(m[c].median())
+
+m['years_exp']        = m.years_exp.fillna(m.years_exp.median())
+m['ol_starters_prev'] = m.ol_starters_prev.fillna(m.ol_starters_prev.median())
+
+print("Final model matrix:", m.shape, "| residual NA in engineered features:", int(m[LAG].isna().sum().sum()))
+```
+
+## Univariate analysis
+
+```{python}
+
+num = ['down','xpass','off_sack_rate_allowed','qb_sack_rate','off_scramble_rate','off_pressure_rate_allowed',
+       'def_pressure_rate_gen','def_sack_rate_gen','yardline_100','years_exp','wp','no_huddle','score_differential',
+       'ol_starters_prev','shotgun','ydstogo']
+
+corr = m[num+['sack']].corr()['sack'].drop('sack').sort_values()
+
+fig, ax = plt.subplots(figsize=(8.5, 5))
+
+ax.barh(corr.index, corr.values, color=[RUST if v>0 else NAVY for v in corr.values])
+ax.axvline(0, color='k', lw=.8); ax.set_title('Point-biserial correlation with sack (sign check)')
+
+plt.tight_layout(); plt.show()
+```
+
+**Note:**
+
+- Every single correlation is small, which is exactly what we should expect for something this noisy. No one feature is going to predict a sack on its own.
+
+- Offenses and quarterbacks that have been giving up sacks recently, and the more obvious passing situations, all push the probability **up** (red bars); nothing points the wrong way. That is a good sign the features are behaving sensibly before we hand them to a model.
+
+# Modeling
+
+## Methodology
+
+We frame this as **probabilistic binary classification** and estimate
+
+$$
+\operatorname{logit}\,P(\text{sack}\mid x) \;=\; f(x_{\text{situational}},\; x_{\text{prior-form}})
+$$
+
+with two families of model:
+
+- **logistic regression** — a simple linear $f$ that is easy to read and a strong benchmark.
+
+- **gradient-boosted trees** (XGBoost / LightGBM) — a flexible $f$ that learns interactions on its own, such as *3rd-and-long against a strong pass rush*.
+
+Because the target is rare and noisy, the main danger is **over-fitting**, so the trees are kept shallow and well regularized.
+
+**Validation :** 
+
+A random split would let the model see the same week from both sides and quietly learn team form. Instead we **train on 2021–2022 and test on the held-out 2023 season** — fitting on the past to predict the future, which is how it would be used.
+
+Finally we **calibrate** the best model with isotonic regression so the output is a usable probability, not just a good ranking.
+
+```{python}
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.calibration import CalibratedClassifierCV, calibration_curve
+from sklearn.metrics import (roc_auc_score, average_precision_score, log_loss, brier_score_loss,
+                             roc_curve, precision_recall_curve, confusion_matrix,
+                             precision_score, recall_score, f1_score)
+
+import xgboost as xgb, lightgbm as lgb
+```
+
+```{python}
+
+NUM = ['down','ydstogo','yardline_100','goal_to_go','shotgun','no_huddle','qtr','game_seconds_remaining',
+ 'half_seconds_remaining','score_differential','score_diff_abs','trailing','wp','vegas_wp',
+ 'posteam_timeouts_remaining','defteam_timeouts_remaining','spread_line','total_line','div_game','xpass','ep',
+ 'is_home','temp','wind','temp_missing','off_sack_rate_allowed','off_qbhit_rate_allowed','off_scramble_rate',
+ 'off_pressure_rate_allowed','off_blitz_rate_faced','off_xpass_mean','def_sack_rate_gen','def_qbhit_rate_gen',
+ 'def_pressure_rate_gen','def_blitz_rate','qb_sack_rate','years_exp','ol_starters_prev']
+
+CAT = ['roof','surface']
+
+y  = m['sack'].astype(int)
+
+tr, te = m.season.isin([2021,2022]), m.season==2023
+
+Xtr, Xte, ytr, yte = m[tr], m[te], y[tr], y[te]
+
+base = ytr.mean()
+
+print(f"Train: {tr.sum():,} dropbacks (sack {ytr.mean():.4f})   [2021-2022]")
+print(f"Test : {te.sum():,} dropbacks (sack {yte.mean():.4f})   [2023, held out]")
+
+pre = ColumnTransformer([
+    ('num', Pipeline([('imp',SimpleImputer(strategy='median')),('sc',StandardScaler())]), NUM),
+    ('cat', Pipeline([('imp',SimpleImputer(strategy='constant',fill_value='unk')),
+                      ('oh',OneHotEncoder(handle_unknown='ignore'))]), CAT)])
+```
+
+
+
+```{python}
+
+# fit the shared preprocessing once, reuse the dense matrices for the tree models
+
+Xtr_p, Xte_p = pre.fit_transform(Xtr), pre.transform(Xte)
+
+preds = {}
+
+preds['Base rate'] = np.full(len(yte), base)                       # naive floor
+
+preds['Logistic'] = (Pipeline([('pre',pre),('clf',LogisticRegression(max_iter=2000, C=1.0))])
+                     .fit(Xtr, ytr).predict_proba(Xte)[:,1])       # interpretable baseline
+
+XGB_KW = dict(n_estimators=400, max_depth=4, learning_rate=0.03, subsample=0.8, colsample_bytree=0.8,
+              min_child_weight=5, reg_lambda=1.0, eval_metric='logloss', n_jobs=4)
+
+xgbm = xgb.XGBClassifier(**XGB_KW).fit(Xtr_p, ytr)
+
+preds['XGBoost'] = xgbm.predict_proba(Xte_p)[:,1]
+
+lgbm = lgb.LGBMClassifier(n_estimators=500, num_leaves=31, learning_rate=0.03, subsample=0.8,
+                          colsample_bytree=0.8, min_child_samples=50, reg_lambda=1.0, verbose=-1).fit(Xtr_p, ytr)
+preds['LightGBM'] = lgbm.predict_proba(Xte_p)[:,1]
+
+cal = CalibratedClassifierCV(xgb.XGBClassifier(**XGB_KW), method='isotonic', cv=3).fit(Xtr_p, ytr)
+
+preds['XGB + isotonic'] = cal.predict_proba(Xte_p)[:,1]
+
+print("Fitted:", ", ".join(preds))
+```
+
+# Evaluation
+
+We look at the models from three angles, because each one answers a different question:
+
+- **Calibration** — can we trust the probabilities? (log-loss, Brier, reliability curve)
+- **Discrimination** — does the model put the riskier plays above the safer ones? (ROC-AUC, PR-AUC)
+- **Decision utility** — is it useful in practice? (decile lift, threshold / confusion matrix)
+
+```{python}
+def evaluate(preds, y):
+    """Headline metric table for a dict of {model name: predicted probabilities}."""
+
+    rows = []
+    for name, p in preds.items():
+        p = np.clip(p, 1e-6, 1-1e-6)
+        rows.append(dict(model=name, AUC=roc_auc_score(y,p), PR_AUC=average_precision_score(y,p),
+                         log_loss=log_loss(y,p), Brier=brier_score_loss(y,p)))
+
+    return pd.DataFrame(rows).set_index('model')
+
+results = evaluate(preds, yte)
+results.round(4)
+```
+
+## Reading the results, model by model
+
+Here is how each model did on the held-out 2023 season. I'll go through them one at a time.
+
+**Base rate.** This is the floor. It ignores everything about the play and predicts the league sack rate for all of them. Its AUC is exactly 0.50 — it can't tell two plays apart — and its PR-AUC (0.067) is just the share of dropbacks that are sacks. Everything else has to beat this to be worth anything.
+
+**Logistic regression.** The simplest real model, and already a clear step up: AUC climbs to about **0.61** and PR-AUC to **0.099**. So a plain linear model, given the right features, picks up most of the signal that is actually there. It is also the easiest to explain, which makes it a good benchmark to judge the rest against.
+
+**XGBoost.** The boosted trees land in the same place on ranking (AUC ≈ **0.61**) but do a little better where it counts for a rare event — PR-AUC rises to **0.104** and log-loss is the lowest of the group. The trees can find interactions by themselves, like third-and-long against a heavy pass rush, and that is where the small edge comes from.
+
+**LightGBM.** A second boosting library, mostly as a cross-check. It comes out a touch behind XGBoost here (AUC ≈ **0.60**, PR-AUC **0.098**). The fact that two different tree libraries land so close together tells me the result is about the data, not a quirk of one tool.
+
+**XGBoost + isotonic calibration.** The same XGBoost model with one extra step that rescales the scores so they line up with real-world frequencies. The ranking actually nudges up to the best AUC of the group (**0.607**), and the real payoff shows up in the reliability curve below, where the predicted probabilities sit almost exactly on the diagonal. Since we care about the probability itself and not just the order, this is the version I'd put forward.
+
+**The short version:** going from the base rate to any real model is a big jump; moving between the real models is small. Logistic gets you most of the way, the trees add a little, and calibration makes the final probabilities the most trustworthy.
+
+```{python}
+colors = {'Logistic':GREEN,'XGBoost':NAVY,'LightGBM':GREY,'XGB + isotonic':RUST}
+fig, ax = plt.subplots(1, 2, figsize=(12, 4.6))
+
+for name in colors:
+    p = preds[name]
+    fpr,tpr,_ = roc_curve(yte,p); ax[0].plot(fpr,tpr,color=colors[name],label=f"{name} ({roc_auc_score(yte,p):.3f})")
+    prec,rec,_ = precision_recall_curve(yte,p); ax[1].plot(rec,prec,color=colors[name],
+                                                           label=f"{name} ({average_precision_score(yte,p):.3f})")
+
+ax[0].plot([0,1],[0,1],'k--',lw=.8); ax[0].set_xlabel('False positive rate'); ax[0].set_ylabel('True positive rate')
+ax[0].set_title('ROC curve'); ax[0].legend(fontsize=8, title='AUC')
+ax[1].axhline(yte.mean(),color='k',ls='--',lw=.8,label=f'base {yte.mean():.3f}')
+ax[1].set_xlabel('Recall'); ax[1].set_ylabel('Precision'); ax[1].set_title('Precision-Recall curve')
+ax[1].legend(fontsize=8, title='Avg precision')
+
+plt.tight_layout(); plt.show()
+```
+
+## Calibration
+
+A probability is only useful if "8%" really happens about 8% of the time. We bin the predictions and compare predicted vs. observed frequency; a perfect model sits on the diagonal.
+
+```{python}
+fig, ax = plt.subplots(1, 2, figsize=(12, 4.6))
+
+for name in ['Logistic','XGBoost','XGB + isotonic']:
+    frac, mean_p = calibration_curve(yte, np.clip(preds[name],1e-6,1-1e-6), n_bins=10, strategy='quantile')
+    ax[0].plot(mean_p, frac, 'o-', color=colors[name], label=name)
+
+ax[0].plot([0,.25],[0,.25],'k--',lw=.8,label='perfect'); ax[0].set_xlabel('Mean predicted probability')
+ax[0].set_ylabel('Observed sack frequency'); ax[0].set_title('Reliability diagram (10 quantile bins)'); ax[0].legend(fontsize=8)
+
+ax[1].hist(preds['XGBoost'], bins=40, color=NAVY, alpha=.85); ax[1].axvline(base, color=RUST, ls='--', label=f'base {base:.3f}')
+ax[1].set_xlabel('Predicted sack probability'); ax[1].set_ylabel('count'); ax[1].set_title('Predicted-probability distribution (XGBoost)')
+ax[1].legend(fontsize=8)
+
+plt.tight_layout(); plt.show()
+```
+
+**Note:**
+
+- The predictions spread from about **2% to 25%**, so the model really is separating safe dropbacks from risky ones rather than hedging toward the average.
+- The reliability points sit right on the diagonal, which means the numbers can be read at face value — an 8% really is about an 8%.
+
+## Decile lift
+
+Sort all 2023 dropbacks by predicted risk into ten equal groups: how concentrated are the actual sacks? This is the most intuitive usefulness check.
+
+```{python}
+dfp = pd.DataFrame({'p': preds['XGBoost'], 'y': yte.values})
+dfp['decile'] = pd.qcut(dfp.p, 10, labels=False, duplicates='drop')
+lift = dfp.groupby('decile').agg(pred=('p','mean'), actual=('y','mean'), n=('y','size'))
+
+fig, ax = plt.subplots(figsize=(9,4.4)); x = np.arange(len(lift))
+ax.bar(x-0.2, lift.actual, 0.4, color=RUST, label='actual'); ax.bar(x+0.2, lift.pred, 0.4, color=NAVY, label='predicted')
+ax.axhline(base, color='k', ls='--', lw=.8, label=f'base {base:.3f}')
+ax.set_xticks(x); ax.set_xticklabels([f"D{i+1}" for i in range(len(lift))])
+ax.set_xlabel('predicted-risk decile (D10 = riskiest)'); ax.set_ylabel('sack rate'); ax.yaxis.set_major_formatter(PCT)
+ax.set_title('Decile lift - predicted vs actual'); ax.legend(fontsize=8)
+
+plt.tight_layout(); plt.show()
+
+top, bot = lift.actual.iloc[-1], lift.actual.iloc[0]
+print(f"Riskiest decile {top:.1%}  |  safest {bot:.1%}  |  base {base:.1%}")
+print(f"Top-decile lift over base: {top/base:.2f}x   |   top-vs-bottom ratio: {top/bot:.2f}x")
+lift.round(4)
+```
+
+**Note:**
+
+- The riskiest tenth of dropbacks is sacked about **13%** of the time, the safest tenth about **4%**, against a 6% base rate. Predicted and actual bars track each other closely, which is the calibration showing up again.
+
+- For a quick read: if you wanted a short watch-list of "plays most likely to end in a sack," the top decile would be right about twice as often as picking at random.
+
+## Decision utility at a threshold
+
+To turn the probability into a yes/no flag, we pick the **F1-optimal** threshold (a default 0.5 would never fire on a 6% event). The model is best thought of as a way to **prioritize**: it surfaces a small group of plays that hold a big share of the sacks.
+
+```{python}
+p = preds['XGB + isotonic']
+prec, rec, thr = precision_recall_curve(yte, p)
+f1s = 2*prec*rec/(prec+rec+1e-12); best = int(np.nanargmax(f1s[:-1])); t = thr[best]
+yhat = (p >= t).astype(int); cm = confusion_matrix(yte, yhat)
+
+fig, ax = plt.subplots(1, 2, figsize=(12, 4.2))
+ax[0].plot(thr, prec[:-1], color=NAVY, label='precision'); ax[0].plot(thr, rec[:-1], color=RUST, label='recall')
+ax[0].plot(thr, f1s[:-1], color=GREEN, label='F1'); ax[0].axvline(t, color='k', ls='--', lw=.8, label=f'thr={t:.3f}')
+ax[0].set_xlabel('threshold'); ax[0].set_title('Precision / recall / F1 vs threshold'); ax[0].legend(fontsize=8)
+
+im = ax[1].imshow(cm, cmap='Blues')
+for i in range(2):
+    for j in range(2):
+        ax[1].text(j,i,f"{cm[i,j]:,}",ha='center',va='center',
+                   color='white' if cm[i,j]>cm.max()/2 else 'black', fontsize=12)
+ax[1].set_xticks([0,1]); ax[1].set_xticklabels(['pred no-sack','pred sack'])
+ax[1].set_yticks([0,1]); ax[1].set_yticklabels(['actual no-sack','actual sack']); ax[1].set_title(f'Confusion matrix @ {t:.3f}')
+
+plt.tight_layout(); plt.show()
+
+yhat = yhat.astype(bool)
+print(f"@thr {t:.3f}:  precision={precision_score(yte,yhat):.3f}  recall={recall_score(yte,yhat):.3f}  F1={f1_score(yte,yhat):.3f}")
+print(f"Flagged {yhat.mean():.1%} of dropbacks; those carry a {yte[yhat].mean():.1%} sack rate ({yte[yhat].mean()/base:.2f}x base).")
+```
+
+**Note:**
+
+- Even at its best operating point, precision is limited — most flagged plays still aren't sacks, because the event is rare and partly random. That is about as sharp as a pre-snap model can get.
+
+- The value is relative: the flagged plays carry well above base-rate risk, which is exactly what you want from a risk score, whether you're a coordinator, a broadcaster, or building a pricing model.
+
+## What the model uses (SHAP)
+
+SHAP splits each prediction into the contribution of each feature, which tells us both what matters most and which way it pushes. We use XGBoost's built-in SHAP so it works across library versions.
+
+```{python}
+import shap
+
+samp = Xte_p[np.random.RandomState(0).choice(Xte_p.shape[0], 2500, replace=False)]
+feat_names = pre.get_feature_names_out()
+sv = xgbm.get_booster().predict(xgb.DMatrix(samp), pred_contribs=True)[:, :-1]   # drop bias column
+
+plt.figure(); shap.summary_plot(sv, samp, feature_names=feat_names, plot_type='bar', max_display=15, show=False)
+plt.title('SHAP global feature importance (XGBoost)'); plt.tight_layout(); plt.show()
+
+plt.figure(); shap.summary_plot(sv, samp, feature_names=feat_names, max_display=15, show=False)
+plt.title('SHAP value distribution (red = high feature value)'); plt.tight_layout(); plt.show()
+```
+
+**Note:**
+
+- The model leans first on the **obvious passing cues** (`xpass`, down, distance, clock and score), then on **recent form** (offense sack/pressure rate allowed, the QB's own sack rate, defensive pressure).
+
+- The directions all match football sense: obvious passing downs, leaky protections, and sack-prone quarterbacks raise the probability. The model is picking up real patterns, not noise.
+
+# Conclusions, Limitations & Next Steps
+
+**What we built.** An out-of-time pipeline that turns the pre-snap picture plus recent form into a calibrated sack probability for any upcoming dropback. The calibrated gradient-boosted model beats the base rate on every measure: **AUC ≈ 0.61**, **PR-AUC ≈ 0.10** (about 1.5× the base rate), lower log-loss and Brier, and about a **2× lift** in the riskiest decile, with well-calibrated probabilities.
+
+**Why the numbers sit where they do.** A sack is a rare, high-variance event, and most of what decides it happens after the snap: the protection scheme, the pass concept, how long the quarterback holds the ball, the matchups up front, and whether the coverage takes away the first read. None of that is in a pre-snap dataset, so there is a real ceiling on how sharp any model can be here. An AUC in the low 0.6s fits that picture, and it's also a sign the model isn't quietly leaking the outcome.
+
+**Limitations.**
+
+- Recent-form features are season-to-date team and QB averages; they miss in-game adjustments and injuries beyond the O-line continuity proxy.
+
+- QB experience is season-level, and scramble rate can't be tied to the passer (scrambles null out `passer_player_id`), so a quarterback's mobility is only partly captured.
+
+- Week 1 of each season has no history to lean on and starts from the league median.
+
+- There's no play-design or personnel data (formation details, number of rushers, pre-snap motion) — likely where most of the remaining signal lives.
+
+**Where I'd go next.**
+
+1. **Next Gen Stats / charting** — time-to-throw, number of pass rushers, personnel package, motion. These are the highest-value additions.
+
+2. **Opponent-adjusted, recency-weighted form** (e.g. exponential decay) instead of flat season-to-date averages.
+
+3. **Matchup-level structure** — hierarchical / mixed-effects models or embeddings for a specific O-line unit against a specific pass rush.
+
+4. **Monotonic constraints** in the trees to firm up calibration, plus a proper time-series cross-validated hyperparameter search and **stacking** of the linear and tree models.
